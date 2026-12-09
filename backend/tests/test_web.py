@@ -368,6 +368,27 @@ class WebTests(unittest.TestCase):
         bob = self.client.get('/api/users?q=bob').json()['items'][0]
         self.assertEqual((bob['daily_limit'], bob['enabled']), (17, 0))
 
+    def test_username_and_verified_email_share_login_status_and_rate_limit(self):
+        email = 'a' * 64 + '@example.com'
+        with self.store.connection(True) as db:
+            db.execute('UPDATE users SET email=? WHERE username=?', (email, 'bob'))
+        tokens, _, _ = self.login(email.upper())
+        self.assertEqual(self.store.authenticate(tokens['access_token'], self.settings.resource)['username'], 'bob')
+
+        self.store.change_user('bob', enabled=False)
+        headers = {'Origin': BASE, 'X-CSRF-Token': self.client.get('/api/session').json()['csrf']}
+        def login(identifier):
+            return self.client.post('/api/login', json={'username': identifier, 'password': PASSWORD}, headers=headers)
+
+        disabled = login(email.upper())
+        self.assertEqual(disabled.status_code, 401)
+        self.assertEqual(disabled.json(), login('unknown@example.com').json())
+        self.store.change_user('bob', enabled=True)
+        for _ in range(18):
+            self.assertTrue(self.store.rate('user-login:' + digest('bob'), 20, 300))
+        self.assertEqual(login('bob').status_code, 429)
+        self.assertEqual(login(email).status_code, 429)
+
     def test_personal_mcp_token_is_session_owned_and_shares_quota(self):
         for method in ('GET', 'POST', 'DELETE'):
             self.assertEqual(self.client.request(method, '/api/mcp-token').status_code, 401)

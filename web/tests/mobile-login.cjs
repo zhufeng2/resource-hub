@@ -8,7 +8,9 @@ const assert = require('node:assert/strict');
 
 async function loginApi(route, pathname) {
   if (pathname === '/api/login') {
-    assert.deepEqual(route.request().postDataJSON(), { username: 'keyboard-test', password: '023456' });
+    const data = route.request().postDataJSON();
+    assert.ok(['keyboard-test', 'test@example.com'].includes(data.username));
+    assert.equal(data.password, '023456');
     return route.fulfill({ json: { username: 'keyboard-test', csrf: 'signed-in', preferences: {} } });
   }
   if (pathname === '/api/history') return route.fulfill({ json: { items: [] } });
@@ -55,7 +57,7 @@ async function serve(page, respond = loginApi) {
         const password = page.locator('#login-panel [name=password]');
         assert.equal(await username.evaluate(el => !!el.closest('label')), false,
           `${engine.name()} ${width}: login input must not be wrapped in a label`);
-        assert.equal(await username.evaluate(el => el.labels?.[0]?.textContent), '账号');
+        assert.equal(await username.evaluate(el => el.labels?.[0]?.textContent), '用户名或绑定邮箱');
         await username.tap();
         await username.pressSequentially('keyboard-test');
         for (const height of [520, 380, 844]) {
@@ -89,7 +91,7 @@ async function serve(page, respond = loginApi) {
         await serve(page);
         await page.goto('http://login.test/');
         const panel = page.locator('#login-panel');
-        const username = panel.getByLabel('账号');
+        const username = panel.getByLabel('用户名或绑定邮箱');
         const password = panel.getByLabel('密码', { exact: true });
         await page.locator('#login-trigger').click();
         assert.equal(await panel.isVisible(), true, 'desktop: panel opens');
@@ -116,6 +118,7 @@ async function serve(page, respond = loginApi) {
         await password.waitFor({ state: 'visible' });
         assert.equal(await username.inputValue(), 'keyboard-test', 'desktop: login uses the recovered username');
         assert.equal(await password.inputValue(), '');
+        await username.fill('test@example.com');
         await password.fill('023456');
         await panel.getByRole('button', { name: '登录', exact: true }).click();
         await page.locator('#user-control').waitFor({ state: 'visible' });
@@ -144,17 +147,20 @@ async function serve(page, respond = loginApi) {
         const users = page.locator('#users-table');
         const dialog = page.locator('#modal');
         await users.getByRole('button', { name: '编辑', exact: true }).click();
-        assert.equal(await dialog.locator('input[type=password]').count(), 0);
+        const newPassword = dialog.getByLabel('新密码');
+        assert.equal(await newPassword.isEditable(), true);
+        await newPassword.evaluate(input => { input.value = '065432'; });
         await dialog.getByLabel('启用账号').uncheck();
         await dialog.getByRole('button', { name: '保存修改' }).click();
         await dialog.waitFor({ state: 'hidden' });
-        await users.getByRole('button', { name: '重置密码' }).click();
-        await dialog.getByLabel('新密码').fill('023456');
-        await dialog.getByRole('button', { name: '确认重置' }).click();
-        await page.getByText('密码已重置。账号停用中，启用后才能登录。', { exact: true }).waitFor();
-        assert.deepEqual(updates, [{ username: 'bob', enabled: false }, { username: 'bob', password: '023456' }]);
+        await users.getByRole('button', { name: '编辑', exact: true }).click();
+        await dialog.getByLabel('启用账号').check();
+        await newPassword.fill('023456');
+        await dialog.getByRole('button', { name: '保存修改' }).click();
+        await page.getByText('密码已重置，请使用新密码登录。', { exact: true }).waitFor();
+        assert.deepEqual(updates, [{ username: 'bob', enabled: false }, { username: 'bob', enabled: true, password: '023456' }]);
         await page.close();
-        console.log(`${engine.name()} separate admin updates: passed`);
+        console.log(`${engine.name()} shared user edit card: passed`);
       }
       {
         const page = await browser.newPage();
@@ -188,7 +194,7 @@ async function serve(page, respond = loginApi) {
         await form.evaluate(element => { element.requestSubmit(); element.requestSubmit(); });
         await page.locator('#login-trigger').click();
         const panel = page.locator('#login-panel');
-        await panel.getByLabel('账号').fill('keyboard-test');
+        await panel.getByLabel('用户名或绑定邮箱').fill('keyboard-test');
         await panel.getByLabel('密码', { exact: true }).fill('wrong-password');
         await panel.getByRole('button', { name: '登录', exact: true }).click();
         await panel.getByText('账号或密码错误，或账号已停用。').waitFor();

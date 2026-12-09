@@ -14,7 +14,7 @@ from backend.library_sync import validate_changes
 from backend.errors import SearchFailure
 from backend.email_verification import VerificationMailer, normalize_email, code_identity
 from backend.service import checkable_url, validate_preferences
-from backend.store import MAX_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR, UserChanged, digest, valid_password_length
+from backend.store import LoginRateLimited, MAX_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR, UserChanged, digest, valid_password_length
 from backend.quark import QuarkError
 
 STATIC = Path(__file__).parent / 'static'
@@ -311,12 +311,13 @@ class Web:
                 not hmac.compare_digest(csrf, request.headers.get('x-csrf-token', ''))):
             raise WebError('请刷新页面后重新登录。', 403)
         data = await self.body(request)
-        username, password = data.get('username', ''), data.get('password', '')
-        if not isinstance(username, str) or not isinstance(password, str) or len(username) > 64 or len(password) > 256:
+        identifier, password = data.get('username', ''), data.get('password', '')
+        if not isinstance(identifier, str) or not isinstance(password, str) or len(identifier) > 254 or len(password) > MAX_PASSWORD_LENGTH:
             raise WebError('账号或密码格式不正确。')
-        if not self.store.rate('user-login:' + digest(username), 20, 300):
-            raise WebError('登录尝试次数过多，请稍后重试。', 429)
-        user = await asyncio.to_thread(self.store.login, username, password)
+        try:
+            user = await asyncio.to_thread(self.store.login_with_identifier, identifier, password)
+        except LoginRateLimited:
+            raise WebError('登录尝试次数过多，请稍后重试。', 429) from None
         if not user:
             raise WebError('账号或密码错误，或账号已停用。', 401)
         self.store.web_logout(request.cookies.get(COOKIE, ''))

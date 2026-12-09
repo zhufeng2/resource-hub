@@ -20,7 +20,10 @@
     surface.querySelector('.muted').textContent=resetting?'验证邮箱，设置新密码':registering?'验证邮箱后创建账号':'使用你的账号开始搜索';
     form.dataset.mode=mode;
     form.querySelector('[data-username-fields]').hidden=resetting;
-    form.querySelector('[name=username]').disabled=resetting;
+    const username=form.querySelector('[name=username]');
+    username.disabled=resetting;
+    username.maxLength=registering?64:254;
+    form.querySelector('[data-username-fields] label').textContent=registering?'用户名':'用户名或绑定邮箱';
     form.querySelector('[data-registration-fields]').hidden=!emailMode;
     form.querySelectorAll('[data-registration-fields] input').forEach(input=>input.disabled=!emailMode);
     const password=form.querySelector('[name=password]');

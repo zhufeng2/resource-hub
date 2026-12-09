@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from backend.store import digest
+from backend.store import LoginRateLimited, MAX_PASSWORD_LENGTH, digest
 
 NO_STORE = {'Cache-Control': 'no-store', 'Pragma': 'no-cache'}
 log = logging.getLogger('uvicorn.error')
@@ -46,7 +46,7 @@ def login_page(ticket, message='', status=200):
 <p class="muted">登录后，允许客户端使用此账号搜索资源。若你在个人主页绑定夸克，客户端也可按绑定权限读取网盘；绑定后可按你的要求转存和创建目录。</p>
 <p class="form-error" role="alert">{message}</p><form method="post" action="/oauth/authorize" data-login-form>
 <input type="hidden" name="ticket" value="{ticket}">
-<label for="username">账号</label><input id="username" name="username" autocomplete="username" maxlength="64" required>
+<label for="username">用户名或绑定邮箱</label><input id="username" name="username" autocomplete="username" maxlength="254" required>
 <label for="password">密码</label><input id="password" type="password" name="password" autocomplete="current-password" maxlength="256" required>
 <button class="primary full" name="action" value="allow">登录并授权搜索</button>
 <button class="text-button full" name="action" value="deny" formnovalidate>取消</button></form>
@@ -169,12 +169,13 @@ class OAuth:
             response = self.redirect(p, error='access_denied')
             response.delete_cookie(authorization_cookie(ticket), path='/oauth/authorize')
             return response
-        username, password = str(form.get('username', '')), str(form.get('password', ''))
-        if len(username) > 64 or len(password) > 256 or form.get('action') != 'allow':
+        identifier, password = str(form.get('username', '')), str(form.get('password', ''))
+        if len(identifier) > 254 or len(password) > MAX_PASSWORD_LENGTH or form.get('action') != 'allow':
             return error('invalid_request')
-        if not self.store.rate('user-login:' + digest(username), 20, 300):
+        try:
+            user = await asyncio.to_thread(self.store.login_with_identifier, identifier, password)
+        except LoginRateLimited:
             return login_page(ticket, '尝试次数过多，请稍后重试', 429)
-        user = await asyncio.to_thread(self.store.login, username, password)
         if not user:
             return login_page(ticket, '账号或密码错误，或账号已停用', 401)
         try:

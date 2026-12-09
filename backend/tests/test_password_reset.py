@@ -117,12 +117,13 @@ class PasswordResetTests(unittest.TestCase):
         self.client.post('/api/logout', headers=admin_headers)
         self.headers['X-CSRF-Token'] = self.client.get('/api/session').json()['csrf']
 
-        def login_as_bob(password):
-            return self.client.post('/api/login', json={'username': 'bob', 'password': password}, headers=self.headers)
+        def login_as_bob(password, identifier='bob'):
+            return self.client.post('/api/login', json={'username': identifier, 'password': password}, headers=self.headers)
 
         self.assertEqual(login_as_bob(PASSWORD).status_code, 401)
-        logged_in = login_as_bob(admin_password)
+        logged_in = login_as_bob(admin_password, ' OWNER@example.com ')
         self.assertEqual(logged_in.status_code, 200, logged_in.text)
+        self.assertEqual(logged_in.json()['username'], 'bob')
         self.client.post('/api/logout', headers={'Origin': BASE, 'X-CSRF-Token': logged_in.json()['csrf']})
         self.headers['X-CSRF-Token'] = self.client.get('/api/session').json()['csrf']
         code = self.send()

@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .email_verification import normalize_email
+
 SHANGHAI = timezone(timedelta(hours=8))
 MCP_TOKEN_DAYS = 7
 MIN_PASSWORD_LENGTH = 6
@@ -22,6 +24,10 @@ PASSWORD_LENGTH_ERROR = f'密码需为 {MIN_PASSWORD_LENGTH}–{MAX_PASSWORD_LEN
 
 
 class UserChanged(ValueError):
+    pass
+
+
+class LoginRateLimited(Exception):
     pass
 
 
@@ -45,6 +51,13 @@ def password_valid(password, stored):
 
 def valid_password_length(password):
     return isinstance(password, str) and MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
+
+
+def _verify_login(row, password):
+    # Unknown users still incur the password hashing cost.
+    encoded = row['password'] if row else '00' * 16 + ':' + '00' * 64
+    valid = password_valid(password, encoded)
+    return dict(row) if valid and row and row['enabled'] else None
 
 
 def pkce(verifier):
@@ -496,10 +509,22 @@ class Store:
     def login(self, username, password):
         with self.connection() as db:
             row = db.execute('SELECT * FROM users WHERE username=?', (username,)).fetchone()
-        # Unknown users still incur the password hashing cost.
-        encoded = row['password'] if row else '00' * 16 + ':' + '00' * 64
-        valid = password_valid(password, encoded)
-        return dict(row) if valid and row and row['enabled'] else None
+        return _verify_login(row, password)
+
+    def login_with_identifier(self, identifier, password):
+        try:
+            email = normalize_email(identifier)
+        except ValueError:
+            email = None
+        with self.connection() as db:
+            # Keep existing usernames usable even if one equals another account's email.
+            row = db.execute('SELECT * FROM users WHERE username=?', (identifier,)).fetchone()
+            if row is None and email is not None:
+                row = db.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+        rate_key = row['username'] if row else email or identifier
+        if not self.rate('user-login:' + digest(rate_key), 20, 300):
+            raise LoginRateLimited()
+        return _verify_login(row, password)
 
     def rate(self, key, maximum, window):
         now = time.time()
