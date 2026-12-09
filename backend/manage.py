@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from .store import MCP_TOKEN_DAYS, Store
+from .store import MCP_TOKEN_DAYS, MIN_PASSWORD_LENGTH, Store
 
 
 def main():
@@ -34,7 +34,7 @@ def main():
     args = parser.parse_args()
     store = Store(args.database)
     if args.command in ('add-user', 'reset-password'):
-        password = getpass.getpass('新密码（至少 12 个字符，不显示）：')
+        password = getpass.getpass(f'新密码（至少 {MIN_PASSWORD_LENGTH} 个字符，不显示）：')
         if password != getpass.getpass('再次输入：'):
             raise ValueError('两次密码不一致')
         if args.command == 'add-user':

@@ -16,6 +16,13 @@ from cryptography.fernet import Fernet, InvalidToken
 
 SHANGHAI = timezone(timedelta(hours=8))
 MCP_TOKEN_DAYS = 7
+MIN_PASSWORD_LENGTH = 6
+MAX_PASSWORD_LENGTH = 256
+PASSWORD_LENGTH_ERROR = f'密码需为 {MIN_PASSWORD_LENGTH}–{MAX_PASSWORD_LENGTH} 个字符'
+
+
+class UserChanged(ValueError):
+    pass
 
 
 def day_key(now=None):
@@ -34,6 +41,10 @@ def password_hash(password, salt=None):
 
 def password_valid(password, stored):
     return hmac.compare_digest(password_hash(password, stored.split(':')[0]), stored)
+
+
+def valid_password_length(password):
+    return isinstance(password, str) and MIN_PASSWORD_LENGTH <= len(password) <= MAX_PASSWORD_LENGTH
 
 
 def pkce(verifier):
@@ -209,8 +220,8 @@ class Store:
             db.execute('DELETE FROM users WHERE id=?', (user_id,))
 
     def add_user(self, username, password, limit, is_admin=False):
-        if not username or len(username) > 64 or not 12 <= len(password) <= 256 or not 0 <= limit <= 10000:
-            raise ValueError('用户名需为 1–64 字符；密码需为 12–256 字符；额度需为 0–10000')
+        if not username or len(username) > 64 or not valid_password_length(password) or not 0 <= limit <= 10000:
+            raise ValueError(f'用户名需为 1–64 字符；{PASSWORD_LENGTH_ERROR}；额度需为 0–10000')
         encoded = password_hash(password)
         with self.connection(True) as db:
             db.execute('INSERT INTO users(id,username,password,daily_limit,is_admin) VALUES(?,?,?,?,?)',
@@ -231,12 +242,12 @@ class Store:
 
     def password_reset_account(self, email):
         with self.connection() as db:
-            row = db.execute('SELECT id,password FROM users WHERE email=? AND enabled=1', (email,)).fetchone()
+            row = db.execute('SELECT id,username,password FROM users WHERE email=? AND enabled=1', (email,)).fetchone()
             return dict(row) if row else None
 
     def reset_password_with_code(self, key, proof, email, user_id, expected_password, password):
-        if not isinstance(password, str) or not 12 <= len(password) <= 256:
-            raise ValueError('密码需为 12–256 字符')
+        if not valid_password_length(password):
+            raise ValueError(PASSWORD_LENGTH_ERROR)
         with self.connection(True) as db:
             row = db.execute('SELECT * FROM email_codes WHERE key=?', (key,)).fetchone()
             if not row or row['expires'] <= time.time() or row['attempts'] >= 5:
@@ -288,28 +299,37 @@ class Store:
             db.execute('DELETE FROM email_codes WHERE key=?', (key,))
         return True
 
-    def change_user(self, username, *, enabled=None, password=None, limit=None, is_admin=None, expected_id=None):
+    def change_user(self, username, *, enabled=None, password=None, limit=None, is_admin=None,
+                    expected_id=None, expected_password=None, member_only=False):
+        if password is not None and not valid_password_length(password):
+            raise ValueError(PASSWORD_LENGTH_ERROR)
+        if limit is not None and not 0 <= limit <= 10000:
+            raise ValueError('额度需为 0–10000')
+        encoded = password_hash(password) if password is not None else None
         with self.connection(True) as db:
-            row = db.execute('SELECT id FROM users WHERE username=?', (username,)).fetchone()
-            if not row or expected_id is not None and row['id'] != expected_id:
+            row = db.execute('SELECT id,password,enabled,is_admin FROM users WHERE username=?', (username,)).fetchone()
+            if expected_id is not None and (not row or row['id'] != expected_id):
+                raise UserChanged('账号不存在')
+            if not row:
                 raise ValueError('账号不存在')
+            if member_only and row['is_admin']:
+                raise UserChanged('账号角色已变更')
+            if expected_password is not None and (not row['enabled'] or row['password'] != expected_password):
+                raise UserChanged('账号状态或密码已变更')
             if enabled is not None:
                 db.execute('UPDATE users SET enabled=? WHERE id=?', (int(enabled), row['id']))
             if is_admin is not None:
                 db.execute('UPDATE users SET is_admin=? WHERE id=?', (int(is_admin), row['id']))
-            if password is not None:
-                if not 12 <= len(password) <= 256:
-                    raise ValueError('密码需为 12–256 字符')
-                db.execute('UPDATE users SET password=? WHERE id=?', (password_hash(password), row['id']))
+            if encoded is not None:
+                db.execute('UPDATE users SET password=? WHERE id=?', (encoded, row['id']))
             if limit is not None:
-                if not 0 <= limit <= 10000:
-                    raise ValueError('额度需为 0–10000')
                 db.execute('UPDATE users SET daily_limit=? WHERE id=?', (limit, row['id']))
-            if password is not None or enabled is False:
+            if password is not None or (enabled is not None and not enabled):
                 for statement in ('DELETE FROM tokens WHERE user_id=?',
                                   'DELETE FROM codes WHERE user_id=?',
                                   'DELETE FROM web_sessions WHERE user_id=?'):
                     db.execute(statement, (row['id'],))
+            return {'enabled': bool(row['enabled'] if enabled is None else enabled)}
 
     def users(self):
         with self.connection() as db:

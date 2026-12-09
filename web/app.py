@@ -14,7 +14,7 @@ from backend.library_sync import validate_changes
 from backend.errors import SearchFailure
 from backend.email_verification import VerificationMailer, normalize_email, code_identity
 from backend.service import checkable_url, validate_preferences
-from backend.store import digest
+from backend.store import MAX_PASSWORD_LENGTH, PASSWORD_LENGTH_ERROR, UserChanged, digest, valid_password_length
 from backend.quark import QuarkError
 
 STATIC = Path(__file__).parent / 'static'
@@ -128,7 +128,9 @@ class Web:
         user = self.store.web_user(request.cookies.get(COOKIE, ''))
         if user:
             return reply(self.profile(user))
-        csrf = secrets.token_urlsafe(32)
+        csrf = request.cookies.get('rh_login', '')
+        if not re.fullmatch(r'[A-Za-z0-9_-]{43}', csrf):
+            csrf = secrets.token_urlsafe(32)
         response = reply({'authenticated': False, 'csrf': csrf, 'registration_enabled': self.mailer.registration_open,
                           'password_reset_enabled': self.mailer.ready})
         response.delete_cookie('rh_login', path='/api/login')
@@ -232,8 +234,8 @@ class Web:
         email, code, password = normalize_email(data['email']), data['code'], data['password']
         if not isinstance(code, str) or not re.fullmatch(r'[0-9]{6}', code):
             raise WebError('请输入 6 位邮箱验证码。')
-        if not isinstance(password, str) or not 12 <= len(password) <= 256:
-            raise WebError('密码需为 12–256 个字符。')
+        if not valid_password_length(password):
+            raise WebError(PASSWORD_LENGTH_ERROR + '。')
         account = self.store.password_reset_account(email)
         verified = False
         if account:
@@ -243,7 +245,8 @@ class Web:
                 account['id'], account['password'], password)
         if not verified:
             raise WebError('验证码错误、已过期或尝试次数过多，请重新获取。')
-        response = reply({'ok': True, 'message': '密码已重置，请使用新密码登录。'})
+        response = reply({'ok': True, 'username': account['username'],
+                          'message': '密码已重置，请使用新密码登录。'})
         # Resetting somebody else's account must not log out the browser's current user.
         current = self.store.web_user(request.cookies.get(COOKIE, ''))
         if not current:
@@ -262,8 +265,8 @@ class Web:
         if (not isinstance(username, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{2,63}', username)
                 or username.lower() in {'admin', 'administrator', 'root', 'system', 'support'}):
             raise WebError('账号需为 3–64 位字母、数字、下划线、点或短横线，不能使用保留名称。')
-        if not isinstance(password, str) or not 12 <= len(password) <= 256:
-            raise WebError('密码需为 12–256 个字符。')
+        if not valid_password_length(password):
+            raise WebError(PASSWORD_LENGTH_ERROR + '。')
         if not isinstance(code, str) or not re.fullmatch(r'[0-9]{6}', code):
             raise WebError('请输入 6 位邮箱验证码。')
         email = normalize_email(data['email'])
@@ -384,14 +387,20 @@ class Web:
         user = self.user(request, write=True)
         data = await self.body(request)
         old, new = data.get('current_password', ''), data.get('password', '')
-        if not isinstance(old, str) or not isinstance(new, str) or len(old) > 256:
+        if not isinstance(old, str) or len(old) > MAX_PASSWORD_LENGTH:
             raise WebError('密码格式不正确。')
+        if not valid_password_length(new):
+            raise WebError(PASSWORD_LENGTH_ERROR + '。')
         if not self.store.rate('password:' + str(user['id']), 10, 300):
             raise WebError('尝试次数过多，请稍后重试。', 429)
         verified = await asyncio.to_thread(self.store.login, user['username'], old)
         if not verified or verified['id'] != user['id']:
             raise WebError('当前密码不正确或账号已失效。')
-        self.store.change_user(user['username'], password=new, expected_id=user['id'])
+        try:
+            await asyncio.to_thread(self.store.change_user, user['username'], password=new,
+                                    expected_id=user['id'], expected_password=verified['password'])
+        except UserChanged:
+            raise WebError('账号状态或密码已变更，请重新登录后再试。', 409) from None
         response = reply({'ok': True, 'message': '密码已更新，请重新登录。'})
         response.delete_cookie(COOKIE, path='/')
         return response
@@ -414,17 +423,17 @@ class Web:
         username = data.get('username', '')
         if not isinstance(username, str):
             raise WebError('账号格式不正确。')
-        limit = data.get('daily_limit', self.settings.default_limit)
+        limit = data.get('daily_limit', self.settings.default_limit if request.method == 'POST' else None)
         if 'is_admin' in data and type(data['is_admin']) is not bool:
             raise WebError('账号状态格式不正确。')
         if data.get('is_admin') is True:
             raise WebError('用户管理仅支持普通账号。', 403)
-        if type(limit) is not int:
+        if ('daily_limit' in data or request.method == 'POST') and type(limit) is not int:
             raise WebError('每日额度必须是整数。')
         if request.method == 'POST':
             password = data.get('password', '')
-            if not isinstance(password, str):
-                raise WebError('密码格式不正确。')
+            if not valid_password_length(password):
+                raise WebError(PASSWORD_LENGTH_ERROR + '。')
             self.store.add_user(username, password, limit, bool(data.get('is_admin', False)))
         else:
             target = self.store.managed_user(username)
@@ -435,11 +444,17 @@ class Web:
             for key in ('enabled', 'is_admin'):
                 if key in data and type(data[key]) is not bool:
                     raise WebError('账号状态格式不正确。')
-            password = data.get('password') or None
+            password = data.get('password')
             if password is not None and not isinstance(password, str):
                 raise WebError('密码格式不正确。')
-            self.store.change_user(username, limit=limit, password=password,
-                                   enabled=data.get('enabled'), is_admin=data.get('is_admin'))
+            if password and not valid_password_length(password):
+                raise WebError(PASSWORD_LENGTH_ERROR + '。')
+            try:
+                current = await asyncio.to_thread(self.store.change_user, username, limit=limit, password=password or None,
+                                                  enabled=data.get('enabled'), expected_id=target['id'], member_only=True)
+            except UserChanged:
+                raise WebError('账号已变更，请重新加载用户列表。', 409) from None
+            return reply({'ok': True, **current})
         return reply({'ok': True})
 
     async def delete_user(self, request):
@@ -501,7 +516,7 @@ class Web:
             except QuarkError as exc:
                 return reply({'error': exc.message, 'code': exc.code}, exc.status)
             except (ValueError, sqlite3.IntegrityError):
-                return reply({'error': '配置格式不正确、账号已存在或密码长度不足 12 位。'}, 400)
+                return reply({'error': '配置格式不正确或账号已存在。'}, 400)
             except SearchFailure as exc:
                 return reply({'error': str(exc)}, 502)
         return endpoint

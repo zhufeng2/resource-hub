@@ -123,7 +123,7 @@ dc ps
 dc exec app python -m backend.manage add-user admin --admin
 ```
 
-已有 `admin` 时跳过创建，密码按提示输入，至少 12 字符。Caddy 管理 HTTPS 证书，验证站点与上游：
+已有 `admin` 时跳过创建，密码按提示输入，至少 6 个字符。Caddy 管理 HTTPS 证书，验证站点与上游：
 
 ```bash
 curl --fail https://你的域名/healthz

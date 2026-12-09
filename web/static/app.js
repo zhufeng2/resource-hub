@@ -14,7 +14,21 @@ class ApiError extends Error{constructor(data,status){super(data.message||data.e
 function node(tag,attrs={},children=[]){const element=document.createElement(tag);for(const[key,value]of Object.entries(attrs)){if(key==='text')element.textContent=value;else if(key==='class')element.className=value;else if(key.startsWith('on'))element.addEventListener(key.slice(2),value);else if(key==='checked'||key==='disabled')element[key]=value;else if(value!==null&&value!==undefined)element.setAttribute(key,value);}for(const child of Array.isArray(children)?children:[children])element.append(child);return element;}
 function message(error){return error instanceof TypeError?'网络连接失败，请检查网络后重试':error.message||String(error);}
 function toast(text){$('toast').textContent=text;$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,3500);}
-async function api(path,options={}){const headers={Accept:'application/json',...(options.body?{'Content-Type':'application/json'}:{}),...options.headers};if(options.method&&options.method!=='GET')headers['X-CSRF-Token']=state.csrf;const response=await fetch(path,{credentials:'same-origin',...options,headers});let data;try{data=await response.json();}catch{throw new Error('服务暂时无法响应，请稍后重试');}if(data.quota&&state.user){state.user.quota=data.quota;renderQuota();}if(!response.ok||data.error)throw new ApiError(data,response.status);return data;}
+async function api(path,options={}){
+  const csrf=state.csrf,signedIn=!!state.user;
+  const headers={Accept:'application/json',...(options.body?{'Content-Type':'application/json'}:{}),...options.headers};
+  if(options.method&&options.method!=='GET')headers['X-CSRF-Token']=csrf;
+  const response=await fetch(path,{credentials:'same-origin',...options,headers});
+  if(response.status===401&&signedIn&&state.csrf===csrf&&state.user&&path!=='/api/login'&&path!=='/api/session'){
+    clearSession();
+    await refreshSession().catch(()=>null);
+  }
+  let data;
+  try{data=await response.json();}catch{throw new Error('服务暂时无法响应，请稍后重试');}
+  if(data.quota&&state.user&&state.csrf===csrf){state.user.quota=data.quota;renderQuota();}
+  if(!response.ok||data.error)throw new ApiError(data,response.status);
+  return data;
+}
 const post=(path,data={},options={})=>api(path,{method:'POST',body:JSON.stringify(data),...options});
 function requestId(){return crypto.randomUUID();}
 async function clipboard(text){try{await navigator.clipboard.writeText(text);toast('已复制');}catch{toast('未能复制，请手动选择链接');}}
@@ -29,36 +43,61 @@ $('avatar').addEventListener('click',()=>setMenu($('user-menu').inert));
 $('avatar').addEventListener('keydown',event=>{if(event.key==='ArrowDown'){event.preventDefault();setMenu(true,true);}});
 $('user-menu').addEventListener('keydown',event=>{const items=[...$('user-menu').querySelectorAll('[role^=menuitem]')].filter(item=>!item.hidden&&!item.closest('[hidden]'));let index=items.indexOf(document.activeElement);if(['ArrowDown','ArrowUp','ArrowLeft','ArrowRight','Home','End'].includes(event.key)){event.preventDefault();index=event.key==='Home'?0:event.key==='End'?items.length-1:(index+(['ArrowDown','ArrowRight'].includes(event.key)?1:-1)+items.length)%items.length;items[index].focus();}});
 window.addEventListener('click',event=>{if(!$('user-control').contains(event.target)&&!$('user-menu').contains(event.target))setMenu(false);});
-window.addEventListener('keydown',event=>{if(event.key==='Escape'){setMenu(false);if(!$('login-panel').hidden)closeLoginPanel();if(!document.querySelector('dialog[open]')&&$('settings-toggle').getAttribute('aria-expanded')==='true')toggleSettings(false);}if(event.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)&&!document.querySelector('dialog[open]')){event.preventDefault();if(location.pathname!=='/')goHome();$('query').focus();}});
+window.addEventListener('keydown',event=>{if(event.key==='Escape'){setMenu(false);if(!$('login-panel').hidden)closeLoginPanel();if(!document.querySelector('dialog[open]')&&$('settings-toggle').getAttribute('aria-expanded')==='true')toggleSettings(false);}if(event.key==='/'&&$('login-panel').hidden&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName)&&!document.querySelector('dialog[open]')){event.preventDefault();if(location.pathname!=='/')goHome();$('query').focus();}});
 function identity(){const user=state.user,signed=!!user;if(mcpCredential.owner!==(user?state.csrf:null)){resetMCPCredential();resetQuarkAccount();}$('login-trigger').hidden=signed;$('user-control').hidden=!signed;$('profile-nav').hidden=!signed;if(!user){resetQuarkAccount();for(const id of ['menu-name','profile-name','account-name','profile-id','account-id'])$(id).textContent='';$('users-table').replaceChildren();return;}const initial=Array.from(user.username)[0].toUpperCase();['avatar','profile-avatar','account-avatar','menu-avatar'].forEach(id=>$(id).textContent=initial);['menu-name','profile-name','account-name'].forEach(id=>$(id).textContent=user.username);$('profile-role').textContent=$('account-role').textContent=user.is_admin?'管理员':'成员';$('profile-id').textContent=$('account-id').textContent='账号 ID · '+(user.id||'—');$('users-tab').hidden=!user.can_manage_users;$('menu-account-label').textContent=(user.is_admin?'管理员':'成员')+' · ID '+(user.id||'—');$('mcp-url').textContent=mcpServiceURL();$('account-status').textContent=user.account_status==='active'?'正常':'已登录';renderQuota();}
 function renderQuota(){updateMenuTheme();const quota=state.user?.quota;if(!quota)return;const unlimited=!!quota.unlimited,remaining=unlimited?'不限':quota.remaining,limit=unlimited?'不限':quota.daily_limit,reset=quota.resets_at?'下次重置：'+new Date(quota.resets_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',month:'long',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false})+'（北京时间）'+(quota.in_progress?' · '+quota.in_progress+' 次搜索处理中':''):'';$('account-remaining').textContent=remaining;$('account-used').textContent=quota.used;$('account-limit').textContent=limit;$('account-remaining-row').hidden=unlimited;$('account-usage-row').hidden=unlimited;$('account-unlimited-row').hidden=!unlimited;$('account-unlimited-used').textContent='今日已用 '+quota.used+' 次';$('account-progress').hidden=unlimited;$('account-progress').max=unlimited?1:Math.max(quota.daily_limit,1);$('account-progress').value=unlimited?0:Math.min(quota.used,quota.daily_limit);$('account-reset').hidden=unlimited;$('account-reset').textContent=reset;}
-async function showAccount(){setMenu(false);if(!state.user){openLogin(()=>showAccount());return;}try{const user=await api('/api/session');if(!user.username){state.user=null;identity();openLogin(()=>showAccount());return;}state.user={...state.user,...user};state.csrf=user.csrf;identity();$('account-dialog').showModal();}catch(error){toast(message(error));}}
+function clearSession(){
+  state.user=null;
+  state.csrf='';
+  state.history=[];
+  state.rows=[];
+  state.search=null;
+  state.cache.clear();
+  state.checks.clear();
+  setMenu(false);
+  for(const id of ['account-dialog','modal'])if($(id).open)$(id).close();
+  identity();
+  renderHistory();
+  if(location.pathname==='/profile')showHome();
+  if(document.body.classList.contains('has-results')){
+    renderStatus('登录已过期','重新登录后继续',[['重新登录',()=>openLogin()]]);
+  }
+}
+let sessionRefresh,sessionRefreshOwner;
+function refreshSession(){
+  const owner=state.csrf;
+  if(sessionRefresh&&sessionRefreshOwner===owner)return sessionRefresh;
+  const request=api('/api/session').then(data=>{
+    if(state.csrf!==owner)return;
+    if(state.user&&(!data.username||owner!==data.csrf))clearSession();
+    state.user=data.username?data:null;
+    state.csrf=data.csrf;
+    state.registrationEnabled=!!data.registration_enabled;
+    state.passwordResetEnabled=!!data.password_reset_enabled;
+    window.ResourceRegistration?.sync();
+    identity();
+  }).finally(()=>{if(sessionRefresh===request)sessionRefresh=null;});
+  sessionRefresh=request;
+  sessionRefreshOwner=owner;
+  return request;
+}
+async function showAccount(){setMenu(false);try{if(state.user)await refreshSession();if(!state.user){openLogin(()=>showAccount());return;}$('account-dialog').showModal();}catch(error){toast(message(error));}}
 $('account-info-trigger').addEventListener('click',showAccount);$('profile-account-info').addEventListener('click',showAccount);$('close-account').addEventListener('click',()=>$('account-dialog').close());
-// Desktop keeps the native dialog. Phones get the same form as a normal
-// in-flow page instead: a top-layer fixed dialog is what lets iOS and Android
-// drop focus (and close the keyboard) when the viewport changes on focus.
-const mobileLogin=matchMedia('(max-width:760px), (hover:none) and (pointer:coarse)');
-const loginForms=[...document.querySelectorAll('[data-login-form]')];
-const loginErrors=()=>loginForms.map(form=>form.querySelector('.form-error')).filter(Boolean);
+const loginForm=$('login-panel').querySelector('[data-login-form]');
+let loginReturnFocus;
 function openLogin(action=null){
   setMenu(false);
-  if(mobileLogin.matches){
-    // An in-flow section cannot sit above an open top-layer dialog (for
-    // example "save settings" while signed out), so close those first.
-    if($('login-dialog').open)$('login-dialog').close('switch');
+  if($('login-panel').hidden){
+    collapseSettings();
     for(const dialog of document.querySelectorAll('dialog[open]'))dialog.close();
+    loginReturnFocus=document.activeElement;
     $('login-panel').hidden=false;
     document.body.classList.add('login-open');
     window.scrollTo({top:0,behavior:'instant'});
     $('close-login-panel').focus({preventScroll:true});
-  }else{
-    $('login-panel').hidden=true;
-    document.body.classList.remove('login-open');
-    $('login-dialog').returnValue='';
-    if(!$('login-dialog').open)$('login-dialog').showModal();
   }
   pendingAction=action;
-  loginErrors().forEach(element=>element.textContent='');
+  loginForm.querySelector('.form-error').textContent='';
 }
 function loginCancelled(){
   pendingJob=null;pendingAction=null;
@@ -68,38 +107,52 @@ function closeLoginPanel(authenticated=false){
   if($('login-panel').hidden)return;
   $('login-panel').hidden=true;
   document.body.classList.remove('login-open');
-  $('login-panel').querySelectorAll('input[type=password],[name=code]').forEach(input=>input.value='');
-  if(!authenticated){loginCancelled();$('login-trigger').focus({preventScroll:true});}
+  loginForm.querySelectorAll('input[type=password],[name=code]').forEach(input=>input.value='');
+  if(!authenticated){
+    loginCancelled();
+    loginReturnFocus?.focus({preventScroll:true});
+    if(document.activeElement===document.body)$('login-trigger').focus({preventScroll:true});
+  }
+  loginReturnFocus=null;
 }
 $('login-trigger').addEventListener('click',()=>openLogin());
-$('close-login').addEventListener('click',()=>$('login-dialog').close());
 $('close-login-panel').addEventListener('click',()=>closeLoginPanel());
-$('login-dialog').addEventListener('close',()=>{$('login-form').querySelectorAll('input[type=password],[name=code]').forEach(input=>input.value='');if(!['authenticated','switch'].includes($('login-dialog').returnValue))loginCancelled();});
-async function boot(){try{const data=await api('/api/session');state.registrationEnabled=!!data.registration_enabled;state.passwordResetEnabled=!!data.password_reset_enabled;window.ResourceRegistration?.sync();state.csrf=data.csrf;state.user=data.username?data:null;state.savedPrefs={...defaults,theme:window.ResourceTheme.preference,...(data.preferences||{})};if(!pendingJob&&!pendingAction)state.prefs=clone(state.savedPrefs);identity();theme(state.prefs.theme);renderSettings();if(state.user)await loadHistory();else{state.history=[];renderHistory();}await restoreURL();}catch(error){toast(message(error));}}
+async function boot(){try{await refreshSession();state.savedPrefs={...defaults,theme:window.ResourceTheme.preference,...(state.user?.preferences||{})};if(!pendingJob&&!pendingAction)state.prefs=clone(state.savedPrefs);theme(state.prefs.theme);renderSettings();if(state.user)await loadHistory();else renderHistory();await restoreURL();}catch(error){toast(message(error));}}
+let loginSubmitting=false;
 async function submitLogin(form){
   const button=form.querySelector('button[type=submit]')||form.querySelector('button'),error=form.querySelector('.form-error');
+  if(loginSubmitting)return;
+  loginSubmitting=true;
   button.disabled=true;if(error)error.textContent='';
   try{
     const registering=form.dataset.mode==='register',resetting=form.dataset.mode==='reset';
     const values=Object.fromEntries(new FormData(form));
     if(resetting&&values.password!==values.confirm)throw new Error('两次输入的密码不一致');
     delete values.confirm;
+    if(sessionRefresh)await sessionRefresh;
+    if(!state.csrf)await refreshSession();
     const data=await post(resetting?'/api/password/reset':registering?'/api/register':'/api/login',values);
-    if(resetting){window.ResourceRegistration.setMode(form,false);form.querySelector('[name=password]').value='';toast(data.message);return;}
+    if(resetting){
+      window.ResourceRegistration.setMode(form,false);
+      form.querySelector('[name=username]').value=data.username??'';
+      if(!form.closest('[hidden]'))form.querySelector(data.username?'[name=password]':'[name=username]').focus();
+      toast(data.message);
+      return;
+    }
     if(registering){window.ResourceRegistration.setMode(form,false);form.querySelector('[name=password]').value='';toast('注册成功，请登录');return;}
     state.user=data;state.csrf=data.csrf;state.savedPrefs={...defaults,...data.preferences};
     if(!pendingJob&&!pendingAction){state.prefs=clone(state.savedPrefs);renderSettings();theme(state.prefs.theme);}
-    identity();form.reset();closeLoginPanel(true);$('login-dialog').close('authenticated');
+    identity();form.reset();closeLoginPanel(true);
     await loadHistory();
     const action=pendingAction,job=pendingJob;pendingAction=null;pendingJob=null;
     if(job)await runSearch(job.query,job.path,job.extra,job.context);else if(action)await action();else await restoreURL();
   }catch(err){
     if(error)error.textContent=message(err);
-    if(err.status===403){const session=await api('/api/session').catch(()=>null);if(session)state.csrf=session.csrf;}
-  }finally{button.disabled=false;}
+    if(err.status===403)await refreshSession().catch(()=>null);
+  }finally{loginSubmitting=false;button.disabled=form.dataset.mode==='reset'&&!state.passwordResetEnabled;}
 }
-loginForms.forEach(form=>form.addEventListener('submit',event=>{event.preventDefault();submitLogin(event.currentTarget);}));
-async function logout(){try{await post('/api/logout');for(const id of ['account-dialog','modal'])if($(id).open)$(id).close();state.user=null;identity();state.rows=[];state.search=null;state.history=[];state.cache.clear();pendingJob=null;pendingAction=null;setMenu(false);goHome();await boot();toast('已退出登录');}catch(error){toast(message(error));}}
+loginForm.addEventListener('submit',event=>{event.preventDefault();submitLogin(event.currentTarget);});
+async function logout(){try{await post('/api/logout');clearSession();pendingJob=null;pendingAction=null;goHome();await boot();toast('已退出登录');}catch(error){toast(message(error));}}
 $('logout-button').addEventListener('click',logout);$('account-logout').addEventListener('click',logout);
 function cancelSearch(){stopWaitingAnimation();if(searchController)searchController.abort();state.epoch++;state.busy=false;$('search-button').disabled=false;$('search-button').querySelector('span').textContent='搜索';}
 function route(url,replace=false){cancelSearch();toggleSettings(false);history[replace?'replaceState':'pushState']({},'',url);window.scrollTo({top:0,behavior:'instant'});restoreURL();}
@@ -120,7 +173,7 @@ $('results').addEventListener('click',event=>{if(event.target.closest('a,button'
 function renderStatus(title,description='',actions=[]){stopWaitingAnimation();$('skeleton').hidden=true;$('result-toolbar').hidden=true;$('pagination').hidden=true;$('results').replaceChildren();$('search-status').hidden=false;$('search-status').replaceChildren(node('h2',{text:title}),...(description?[node('p',{text:description})]:[]),...(actions.length?[node('div',{class:'status-actions'},actions.map(([text,action],i)=>node('button',{class:i?'text-button':'secondary',text,onclick:action})))]:[]));}
 function stopWaitingAnimation(){clearInterval(waitingTimer);waitingTimer=null;}
 function loading(){stopWaitingAnimation();setResultMode(true);$('search-status').hidden=false;const phase=node('p',{class:'waiting-caption',text:'正在查找相关资源'}),elapsed=node('span',{class:'waiting-elapsed','aria-hidden':'true',text:'请稍候'});$('search-status').replaceChildren(node('div',{class:'waiting-state'},[node('img',{class:'waiting-gears',src:'/assets/search-gears.svg',alt:'','aria-hidden':'true'}),node('h2',{text:'正在搜索'}),phase,elapsed]));const started=performance.now();waitingTimer=setInterval(()=>{const seconds=Math.floor((performance.now()-started)/1000);elapsed.textContent='已等待 '+seconds+' 秒';phase.textContent=seconds>=12?'仍在等待搜索来源返回结果':seconds>=5?'搜索还在进行，请稍候':'正在查找相关资源';},1000);$('result-toolbar').hidden=true;$('pagination').hidden=true;$('results').replaceChildren();$('skeleton').hidden=false;$('skeleton').replaceChildren(...Array.from({length:3},()=>node('div',{class:'skeleton-row'},[node('span',{class:'skeleton-icon'}),node('div',{class:'skeleton-content'},[node('div',{class:'skeleton-line'}),node('div',{class:'skeleton-line short'})])])));$('results-region').setAttribute('aria-busy','true');}
-async function runSearch(query,path='/api/search',extra={},context={}){query=query.trim();if(!query){$('input-error').textContent='请输入搜索关键词';$('input-error').hidden=false;$('query').focus();return;}if(state.busy)return;collapseSettings();const options=clone(context.options||state.prefs),rid=context.rid||requestId();if(!state.user){pendingJob={query,path,extra,context:{...context,options,rid}};openLogin();return;}const epoch=++state.epoch;searchController=new AbortController();state.busy=true;state.job={query,path,extra,context:{...context,options,rid,replace:true}};$('query').value=query;updateClear();$('input-error').hidden=true;$('search-button').disabled=true;$('search-button').querySelector('span').textContent='搜索中';state.search=null;if(location.pathname==='/profile')window.scrollTo({top:0,behavior:'instant'});history[context.replace?'replaceState':'pushState']({},'',searchURL(query,options,{rid,refresh:!!extra.refresh}));showHome();loading();const start=performance.now();try{const payload={query,request_id:rid,options,...extra};let data=await post(path,payload,{signal:searchController.signal});if(data.available_count>data.results.length)data=await api('/api/results/'+encodeURIComponent(data.search_id),{signal:searchController.signal});if(epoch!==state.epoch)return;data.elapsed=((performance.now()-start)/1000).toFixed(1);state.prefs=options;state.page=0;setResults(data);loadHistory();}catch(error){if(epoch!==state.epoch||error.name==='AbortError')return;state.rows=[];if(error.status===401){state.user=null;identity();pendingJob=state.job;renderStatus('登录已过期','重新登录后继续搜索',[['重新登录',()=>openLogin()]]);}else if(error.code==='daily_limit_reached')renderStatus('今日搜索次数已用完','可以在账户信息中查看额度和重置时间',[['查看账户信息',showAccount]]);else renderStatus('这次搜索未能完成',message(error),[['重试',()=>runSearch(query,path,extra,{...context,options,rid,replace:true})],['修改设置',()=>toggleSettings(true)]]);}finally{if(epoch===state.epoch){stopWaitingAnimation();state.busy=false;$('search-button').disabled=false;$('search-button').querySelector('span').textContent='搜索';$('results-region').setAttribute('aria-busy','false');}}}
+async function runSearch(query,path='/api/search',extra={},context={}){query=query.trim();if(!query){$('input-error').textContent='请输入搜索关键词';$('input-error').hidden=false;$('query').focus();return;}if(state.busy)return;collapseSettings();const options=clone(context.options||state.prefs),rid=context.rid||requestId();if(!state.user){pendingJob={query,path,extra,context:{...context,options,rid}};openLogin();return;}const epoch=++state.epoch;searchController=new AbortController();state.busy=true;state.job={query,path,extra,context:{...context,options,rid,replace:true}};$('query').value=query;updateClear();$('input-error').hidden=true;$('search-button').disabled=true;$('search-button').querySelector('span').textContent='搜索中';state.search=null;if(location.pathname==='/profile')window.scrollTo({top:0,behavior:'instant'});history[context.replace?'replaceState':'pushState']({},'',searchURL(query,options,{rid,refresh:!!extra.refresh}));showHome();loading();const start=performance.now();try{const payload={query,request_id:rid,options,...extra};let data=await post(path,payload,{signal:searchController.signal});if(data.available_count>data.results.length)data=await api('/api/results/'+encodeURIComponent(data.search_id),{signal:searchController.signal});if(epoch!==state.epoch)return;data.elapsed=((performance.now()-start)/1000).toFixed(1);state.prefs=options;state.page=0;setResults(data);loadHistory();}catch(error){if(epoch!==state.epoch||error.name==='AbortError')return;state.rows=[];if(error.status===401&&!state.user){pendingJob=state.job;renderStatus('登录已过期','重新登录后继续搜索',[['重新登录',()=>openLogin()]]);}else if(error.code==='daily_limit_reached')renderStatus('今日搜索次数已用完','可以在账户信息中查看额度和重置时间',[['查看账户信息',showAccount]]);else renderStatus('这次搜索未能完成',message(error),[['重试',()=>runSearch(query,path,extra,{...context,options,rid,replace:true})],['修改设置',()=>toggleSettings(true)]]);}finally{if(epoch===state.epoch){stopWaitingAnimation();state.busy=false;$('search-button').disabled=false;$('search-button').querySelector('span').textContent='搜索';$('results-region').setAttribute('aria-busy','false');}}}
 function setResults(data,writeURL=true){stopWaitingAnimation();state.search=data;state.rows=data.results||[];state.cache.set(data.search_id,data);state.checks.clear();$('query').value=data.query||'';updateClear();$('search-status').hidden=true;$('skeleton').hidden=true;$('results-region').setAttribute('aria-busy','false');$('result-toolbar').hidden=false;$('sort-results').value=state.prefs.sort;setResultMode(true);renderResults(true);if(writeURL)syncURL();document.title=(data.query||'搜索')+' · Resource Hub';}
 function filteredRows(){const include=words(state.prefs.include_words),exclude=words(state.prefs.exclude_words);const rows=state.rows.filter(row=>{const text=(row.title+' '+row.source).toLowerCase();return(!include.length||(state.prefs.match_mode==='all'?include.every(word=>text.includes(word)):include.some(word=>text.includes(word))))&&!exclude.some(word=>text.includes(word))&&!(state.prefs.hide_invalid&&state.checks.get(row.url)?.state==='bad');});if(state.prefs.sort==='newest')rows.sort((a,b)=>(Date.parse(b.datetime)||0)-(Date.parse(a.datetime)||0));return rows;}
 function highlighted(text,query){const fragment=document.createDocumentFragment(),index=text.toLowerCase().indexOf(query.toLowerCase());if(index<0||!query){fragment.append(text);return fragment;}fragment.append(text.slice(0,index),node('mark',{text:text.slice(index,index+query.length)}),text.slice(index+query.length));return fragment;}
@@ -228,7 +281,23 @@ async function loadResult(id){try{const data=await api('/api/results/'+encodeURI
 $('refresh-history').addEventListener('click',loadHistory);
 function accountTab(tab,write=true){if(!['history','security','users'].includes(tab)||(tab==='users'&&!state.user?.can_manage_users))tab='history';state.tab=tab;document.querySelectorAll('[data-account-panel]').forEach(panel=>panel.hidden=panel.dataset.accountPanel!==tab);document.querySelectorAll('[data-account-tab]').forEach(button=>{const active=button.dataset.accountTab===tab;button.setAttribute('aria-selected',String(active));button.tabIndex=active?0:-1;});if(write)history.replaceState({},'','/profile'+(tab==='history'?'':'?tab='+tab));if(tab==='history')loadHistory();if(tab==='users')loadUsers();if(tab==='security'){updateMCPCredential();loadQuarkAccount();}}
 const tabs=[...document.querySelectorAll('[data-account-tab]')];tabs.forEach(button=>{button.addEventListener('click',()=>accountTab(button.dataset.accountTab));button.addEventListener('keydown',event=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;event.preventDefault();const visible=tabs.filter(tab=>!tab.hidden),index=visible.indexOf(button),next=event.key==='Home'?0:event.key==='End'?visible.length-1:(index+(event.key==='ArrowRight'?1:-1)+visible.length)%visible.length;visible[next].focus();accountTab(visible[next].dataset.accountTab);});});
-$('password-form').addEventListener('submit',async event=>{event.preventDefault();const form=event.currentTarget,data=Object.fromEntries(new FormData(form));if(data.password!==data.confirm){toast('两次输入的密码不一致');return;}try{await post('/api/password',data);form.reset();state.user=null;identity();await boot();openLogin(()=>goProfile('security'));toast('密码已更新，请重新登录');}catch(error){toast(message(error));}});
+$('password-form').addEventListener('submit',async event=>{
+  event.preventDefault();
+  const form=event.currentTarget,button=form.querySelector('button[type=submit]');
+  if(button.disabled)return;
+  const {current_password,password,confirm}=Object.fromEntries(new FormData(form));
+  if(password!==confirm){toast('两次输入的密码不一致');return;}
+  button.disabled=true;
+  try{
+    await post('/api/password',{current_password,password});
+    form.reset();
+    clearSession();
+    await boot();
+    openLogin(()=>goProfile('security'));
+    toast('密码已更新，请重新登录');
+  }catch(error){toast(message(error));}
+  finally{button.disabled=false;}
+});
 let mcpCredential={owner:null,token:'',active:false,expires:null,busy:false,loaded:false,version:0};
 function mcpServiceURL(){return state.user?(state.user.mcp_url||new URL('/mcp',location.origin).href):'';}
 function resetMCPCredential(){

@@ -43,14 +43,14 @@ class WebTests(unittest.TestCase):
         self.store.change_user('alice', is_admin=True)
         self.store.add_user('admin', PASSWORD, 5, is_admin=True)
 
-    def web_login(self, username='alice'):
+    def web_login(self, username='alice', password=PASSWORD):
         response = self.client.get('/api/session')
         if response.json().get('username'):
             self.client.post('/api/logout', json={}, headers={
                 'Origin': BASE, 'X-CSRF-Token': response.json()['csrf']})
             response = self.client.get('/api/session')
         csrf = response.json()['csrf']
-        response = self.client.post('/api/login', json={'username': username, 'password': PASSWORD},
+        response = self.client.post('/api/login', json={'username': username, 'password': password},
                                     headers={'Origin': BASE, 'X-CSRF-Token': csrf})
         self.assertEqual(response.status_code, 200, response.text)
         return {'Origin': BASE, 'X-CSRF-Token': response.json()['csrf']}
@@ -92,9 +92,9 @@ class WebTests(unittest.TestCase):
         invalid = self.client.put('/api/preferences', json={'admin': True}, headers=headers)
         self.assertEqual(invalid.status_code, 400)
         headers = self.web_login('admin')
-        created = self.client.post('/api/users', json={'username': 'charlie', 'password': PASSWORD, 'daily_limit': 7}, headers=headers)
+        created = self.client.post('/api/users', json={'username': 'charlie', 'password': '023456', 'daily_limit': 7}, headers=headers)
         self.assertEqual(created.status_code, 200, created.text)
-        self.assertEqual(self.store.login('charlie', PASSWORD)['daily_limit'], 7)
+        self.assertEqual(self.store.login('charlie', '023456')['daily_limit'], 7)
         config = {'cloud_types': ['baidu'], 'auto_check': True, 'theme': 'dark'}
         saved = self.client.put('/api/preferences', json=config, headers=headers)
         self.assertEqual(saved.status_code, 200, saved.text)
@@ -334,13 +334,39 @@ class WebTests(unittest.TestCase):
         headers = self.web_login()
         tokens, _, _ = self.login()
         personal = self.client.post('/api/mcp-token', headers=headers).json()['token']
-        result = self.client.post('/api/password', json={'current_password': PASSWORD, 'password': 'new-long-password-2026'}, headers=headers)
+        result = self.client.post('/api/password', json={'current_password': PASSWORD, 'password': '123456'}, headers=headers)
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(self.client.get('/api/history').status_code, 401)
+        self.assertIsNotNone(self.store.login('alice', '123456'))
         self.assertIsNone(self.store.authenticate(tokens['access_token'], self.settings.resource))
         self.assertIsNone(self.store.authenticate(personal, self.settings.resource))
         with self.store.connection() as db:
             self.assertEqual(db.execute('SELECT count(*) FROM mcp_token_secrets').fetchone()[0], 0)
+
+    def test_password_change_does_not_overwrite_a_concurrent_reset(self):
+        headers = self.web_login('bob')
+        login = self.store.login
+        reset_password = 'completed-reset-password'
+
+        def verify_with_reset(username, password):
+            verified = login(username, password)
+            self.store.change_user(username, password=reset_password)
+            return verified
+
+        with patch.object(self.store, 'login', side_effect=verify_with_reset):
+            response = self.client.post('/api/password', headers=headers,
+                json={'current_password': PASSWORD, 'password': 'second-change-password'})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIsNotNone(login('bob', reset_password))
+
+    def test_admin_updates_preserve_fields_omitted_from_patch(self):
+        headers = self.web_login('admin')
+        for changes in ({'daily_limit': 17}, {'enabled': False}, {'password': 'admin-reset-password'}):
+            response = self.client.patch('/api/users', headers=headers, json={'username': 'bob', **changes})
+            self.assertEqual(response.status_code, 200, response.text)
+        self.assertIs(response.json()['enabled'], False)
+        bob = self.client.get('/api/users?q=bob').json()['items'][0]
+        self.assertEqual((bob['daily_limit'], bob['enabled']), (17, 0))
 
     def test_personal_mcp_token_is_session_owned_and_shares_quota(self):
         for method in ('GET', 'POST', 'DELETE'):

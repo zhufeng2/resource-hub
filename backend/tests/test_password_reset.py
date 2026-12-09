@@ -44,6 +44,7 @@ class PasswordResetTests(unittest.TestCase):
         self.assertEqual(self.mail.call_args.args[0], 'owner@example.com')
         response = self.reset(code)
         self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['username'], 'bob')
         self.assertEqual(response.headers['cache-control'], 'no-store')
         self.assertIsNone(self.store.login('bob', PASSWORD))
         self.assertIsNotNone(self.store.login('bob', NEW_PASSWORD))
@@ -101,9 +102,35 @@ class PasswordResetTests(unittest.TestCase):
         self.assertEqual(self.reset(code).status_code, 400)
         with self.store.connection(True) as db:
             db.execute('UPDATE email_codes SET expires=9999999999')
+        self.client.cookies.clear()
         self.headers['X-CSRF-Token'] = self.client.get('/api/session').json()['csrf']
         self.assertEqual(self.reset(code).status_code, 400)
         self.assertIsNotNone(self.store.login('bob', PASSWORD))
+
+    def test_admin_and_email_reset_allow_web_login_with_latest_password(self):
+        admin_password = '023456'
+        recovered_password = '654321'
+        admin_headers = self.web_login('admin')
+        updated = self.client.patch('/api/users', json={'username': 'bob', 'password': admin_password},
+                                    headers=admin_headers)
+        self.assertEqual(updated.status_code, 200, updated.text)
+        self.client.post('/api/logout', headers=admin_headers)
+        self.headers['X-CSRF-Token'] = self.client.get('/api/session').json()['csrf']
+
+        def login_as_bob(password):
+            return self.client.post('/api/login', json={'username': 'bob', 'password': password}, headers=self.headers)
+
+        self.assertEqual(login_as_bob(PASSWORD).status_code, 401)
+        logged_in = login_as_bob(admin_password)
+        self.assertEqual(logged_in.status_code, 200, logged_in.text)
+        self.client.post('/api/logout', headers={'Origin': BASE, 'X-CSRF-Token': logged_in.json()['csrf']})
+        self.headers['X-CSRF-Token'] = self.client.get('/api/session').json()['csrf']
+        code = self.send()
+        self.assertEqual(self.client.get('/api/session').json()['csrf'], self.headers['X-CSRF-Token'])
+        reset = self.reset(code, password=recovered_password)
+        self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertEqual(login_as_bob(admin_password).status_code, 401)
+        self.assertEqual(login_as_bob(recovered_password).status_code, 200)
 
     def test_register_code_and_late_code_after_password_change_cannot_reset(self):
         csrf = self.headers['X-CSRF-Token']

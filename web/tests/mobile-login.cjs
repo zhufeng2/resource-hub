@@ -6,13 +6,26 @@ const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 const assert = require('node:assert/strict');
 
-async function serve(page) {
+async function loginApi(route, pathname) {
+  if (pathname === '/api/login') {
+    assert.deepEqual(route.request().postDataJSON(), { username: 'keyboard-test', password: '023456' });
+    return route.fulfill({ json: { username: 'keyboard-test', csrf: 'signed-in', preferences: {} } });
+  }
+  if (pathname === '/api/history') return route.fulfill({ json: { items: [] } });
+  if (pathname === '/api/password/reset') {
+    assert.deepEqual(route.request().postDataJSON(), {
+      email: 'test@example.com', code: '123456', password: '023456'
+    });
+    return route.fulfill({ json: { ok: true, username: 'keyboard-test', message: '密码已重置，请使用新密码登录。' } });
+  }
+  return route.fulfill({ json: { csrf: 'test-csrf', preferences: {}, password_reset_enabled: true } });
+}
+
+async function serve(page, respond = loginApi) {
   await page.route('http://login.test/**', async route => {
     const url = new URL(route.request().url());
-    if (url.pathname.startsWith('/api/')) {
-      return route.fulfill({ json: { csrf: 'test-csrf', preferences: {} } });
-    }
-    const file = url.pathname === '/' ? 'index.html' : url.pathname.replace('/assets/', '');
+    if (url.pathname.startsWith('/api/')) return respond(route, url.pathname);
+    const file = url.pathname === '/' || url.pathname === '/profile' ? 'index.html' : url.pathname.replace('/assets/', '');
     const contentType = file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html';
     await route.fulfill({ body: await readFile(path.join(__dirname, '../static', file)), contentType });
   });
@@ -31,8 +44,7 @@ async function serve(page) {
         await page.locator('#login-trigger').click();
         // Phones use an in-flow page section, not a top-layer fixed dialog.
         assert.equal(await page.locator('#login-panel').isVisible(), true, `${engine.name()} ${width}: panel visible`);
-        assert.equal(await page.locator('#login-dialog').evaluate(el => el.open), false,
-          `${engine.name()} ${width}: dialog stays closed`);
+        assert.equal(await page.locator('dialog[open]').count(), 0, `${engine.name()} ${width}: no open dialog`);
         assert.equal(await page.locator('#login-panel').evaluate(el => getComputedStyle(el).position), 'static',
           `${engine.name()} ${width}: panel is in normal flow`);
         assert.equal(await page.locator('#login-panel').evaluate(el => {
@@ -72,20 +84,121 @@ async function serve(page) {
         console.log(`${engine.name()} ${width}px: passed`);
       }
       {
-        // Wide screens keep the native dialog.
         const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
         const page = await context.newPage();
         await serve(page);
         await page.goto('http://login.test/');
+        const panel = page.locator('#login-panel');
+        const username = panel.getByLabel('账号');
+        const password = panel.getByLabel('密码', { exact: true });
         await page.locator('#login-trigger').click();
-        assert.equal(await page.locator('#login-dialog').evaluate(el => el.open), true, 'desktop: dialog opens');
-        assert.equal(await page.locator('#login-dialog [name=username]').evaluate(el => !!el.closest('label')), false,
-          'desktop: login input must not be wrapped in a label');
-        assert.equal(await page.locator('#login-panel').isVisible(), false, 'desktop: panel stays hidden');
+        assert.equal(await panel.isVisible(), true, 'desktop: panel opens');
+        assert.equal(await password.evaluate(el => el.closest('dialog') === null), true,
+          'desktop: the password field must stay outside the native dialog');
+        assert.equal(await page.locator('#home-view').isVisible(), false);
+        await panel.getByRole('button', { name: '忘记密码' }).click();
+        assert.equal(await panel.getByLabel('新密码', { exact: true }).getAttribute('autocomplete'), 'new-password');
+        await panel.getByRole('button', { name: '返回登录' }).click();
+        assert.equal(await password.getAttribute('autocomplete'), 'current-password');
+        await password.fill('discard-on-close');
         await page.keyboard.press('Escape');
-        assert.equal(await page.locator('#login-dialog').evaluate(el => el.open), false, 'desktop: Escape closes');
+        assert.equal(await panel.isVisible(), false, 'desktop: Escape closes');
+        assert.equal(await page.locator('#login-trigger').evaluate(el => el === document.activeElement), true);
+        await page.locator('#login-trigger').click();
+        assert.equal(await password.inputValue(), '');
+        await username.fill('different-account');
+        await panel.getByRole('button', { name: '忘记密码' }).click();
+        await panel.getByLabel('邮箱', { exact: true }).fill('test@example.com');
+        await panel.getByLabel('邮箱验证码', { exact: true }).fill('123456');
+        await panel.getByLabel('新密码', { exact: true }).fill('023456');
+        await panel.getByLabel('确认新密码', { exact: true }).fill('023456');
+        await panel.getByRole('button', { name: '重置密码', exact: true }).click();
+        await password.waitFor({ state: 'visible' });
+        assert.equal(await username.inputValue(), 'keyboard-test', 'desktop: login uses the recovered username');
+        assert.equal(await password.inputValue(), '');
+        await password.fill('023456');
+        await panel.getByRole('button', { name: '登录', exact: true }).click();
+        await page.locator('#user-control').waitFor({ state: 'visible' });
+        assert.equal(await panel.isVisible(), false, 'desktop: successful login closes the panel');
         await context.close();
         console.log(`${engine.name()} desktop: passed`);
+      }
+      {
+        const page = await browser.newPage();
+        const updates = [];
+        const bob = { id: 2, username: 'bob', enabled: 1, daily_limit: 17, is_admin: 0 };
+        await serve(page, async (route, pathname) => {
+          if (pathname === '/api/session') return route.fulfill({ json: {
+            id: '1', username: 'admin', csrf: 'test-admin', preferences: {}, is_admin: true, can_manage_users: true
+          } });
+          if (pathname !== '/api/users') return loginApi(route, pathname);
+          if (route.request().method() === 'PATCH') {
+            const changes = route.request().postDataJSON();
+            updates.push(changes);
+            if ('enabled' in changes) bob.enabled = Number(changes.enabled);
+            return route.fulfill({ json: { ok: true, enabled: Boolean(bob.enabled) } });
+          }
+          return route.fulfill({ json: { page: 1, pages: 1, total: 1, items: [bob] } });
+        });
+        await page.goto('http://login.test/profile?tab=users');
+        const users = page.locator('#users-table');
+        const dialog = page.locator('#modal');
+        await users.getByRole('button', { name: '编辑', exact: true }).click();
+        assert.equal(await dialog.locator('input[type=password]').count(), 0);
+        await dialog.getByLabel('启用账号').uncheck();
+        await dialog.getByRole('button', { name: '保存修改' }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        await users.getByRole('button', { name: '重置密码' }).click();
+        await dialog.getByLabel('新密码').fill('023456');
+        await dialog.getByRole('button', { name: '确认重置' }).click();
+        await page.getByText('密码已重置。账号停用中，启用后才能登录。', { exact: true }).waitFor();
+        assert.deepEqual(updates, [{ username: 'bob', enabled: false }, { username: 'bob', password: '023456' }]);
+        await page.close();
+        console.log(`${engine.name()} separate admin updates: passed`);
+      }
+      {
+        const page = await browser.newPage();
+        let expired = false;
+        let sessionReads = 0;
+        let changes = 0;
+        await serve(page, async (route, pathname) => {
+          if (pathname === '/api/session') {
+            sessionReads += 1;
+            return route.fulfill({ json: expired ? { csrf: 'new-anonymous-csrf' }
+              : { id: '2', username: 'keyboard-test', preferences: {}, csrf: 'old-signed-in-csrf' } });
+          }
+          if (pathname === '/api/password') {
+            changes += 1;
+            expired = true;
+            return route.fulfill({ status: 401, json: { error: '请先登录。' } });
+          }
+          if (pathname === '/api/login') {
+            assert.equal(route.request().headers()['x-csrf-token'], 'new-anonymous-csrf');
+            if (route.request().postDataJSON().password !== '023456') {
+              return route.fulfill({ status: 401, json: { error: '账号或密码错误，或账号已停用。' } });
+            }
+          }
+          return loginApi(route, pathname);
+        });
+        await page.goto('http://login.test/profile?tab=security');
+        const form = page.locator('#password-form');
+        await form.getByLabel('当前密码').fill('654321');
+        await form.getByLabel('新密码', { exact: true }).fill('023456');
+        await form.getByLabel('确认新密码').fill('023456');
+        await form.evaluate(element => { element.requestSubmit(); element.requestSubmit(); });
+        await page.locator('#login-trigger').click();
+        const panel = page.locator('#login-panel');
+        await panel.getByLabel('账号').fill('keyboard-test');
+        await panel.getByLabel('密码', { exact: true }).fill('wrong-password');
+        await panel.getByRole('button', { name: '登录', exact: true }).click();
+        await panel.getByText('账号或密码错误，或账号已停用。').waitFor();
+        assert.equal(sessionReads, 2, 'failed login does not refresh the anonymous session');
+        await panel.getByLabel('密码', { exact: true }).fill('023456');
+        await panel.getByRole('button', { name: '登录', exact: true }).click();
+        await page.locator('#user-control').waitFor({ state: 'visible' });
+        assert.equal(changes, 1, 'password update did not submit twice');
+        await page.close();
+        console.log(`${engine.name()} session expiry and re-login: passed`);
       }
     } finally { await browser.close(); }
   }

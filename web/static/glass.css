@@ -219,7 +219,6 @@ input[role=switch]:checked { background:var(--accent); }
 .login-card { padding:40px; }
 .login-card h1 { font-size:32px; }
 .login-card .eyebrow { display:none; }
-.login-dialog .eyebrow { letter-spacing:0;font-size:12px; }
 .pill { background:rgb(255 255 255 / 50%);color:var(--ink);border-color:var(--line);border-radius:16px; }
 .danger-text,.check-state.bad { color:var(--danger);text-decoration:underline;text-underline-offset:3px; }
 .form-error:empty { margin:0; }
@@ -271,7 +270,6 @@ input[role=switch]:checked { background:var(--accent); }
   .settings-back { font-size:12px; }
   .user-menu { max-width:calc(100vw - 36px); }
   .login-card { padding:24px; }
-  .login-dialog { padding:28px 24px; }
 }
 /* No nested glass on settings; full-screen mobile sheets keep safe-area spacing. */
 @media(max-width:600px) {
@@ -327,11 +325,9 @@ html { scrollbar-gutter:stable both-edges; }
 .hero-inner p,
 .search-status p,
 .profile-empty p,
-.login-help,
-.login-dialog > p { margin-inline:auto; }
+.login-help { margin-inline:auto; }
 .hero-inner,.search-context,.home-history,.search-status,.profile-empty { text-align:center; }
 .home-history { align-items:center; }
-.login-dialog > .eyebrow,.login-dialog > h2,.login-dialog > p,
 .login-card > h1,.login-card > p { text-align:center; }
 .login-card > p { margin-inline:auto; }
 
@@ -435,29 +431,27 @@ html { scrollbar-gutter:stable both-edges; }
 #security-panel .mcp-token-footer { flex-direction:column;align-items:flex-start;gap:12px; }
 #security-panel #password-form,#security-panel .mcp-connection { width:100%;max-width:none; }
 
-/* The dialog is desktop-only; phones use the in-flow #login-panel below. */
-#login-dialog { animation:none;transform:none; }
-#login-dialog input { font-size:16px;transition:none; }
-
-/* Mobile login is a normal page section instead of a top-layer dialog.
-   In-flow fields let the browser pan/scroll the focused input above the
-   keyboard without moving the field or dropping its focus. */
+/* Keep login fields out of the top layer for password-manager overlays
+   and allow mobile browsers to scroll focused fields above the keyboard. */
 body.login-open #home-view,
 body.login-open #profile-view { display:none!important; }
-#login-panel { align-items:flex-start;padding:36px 18px 48px; }
+#login-panel { align-items:flex-start; }
 /* Keep the login page from changing height with viewport units while the
    keyboard resizes the layout viewport in Android WebViews. */
 body.login-open,body.login-open main { min-height:0; }
-#login-panel .login-card { width:min(390px,100%);max-width:100%;padding:28px 24px; }
+#login-panel .login-card { width:min(390px,100%);padding:37px; }
 #login-panel .login-card h1 { font-size:25px;letter-spacing:-.5px; }
 /* 16px stops iOS Safari from zooming the page when a field is focused. */
-#login-panel input { font-size:16px; }
+#login-panel input { font-size:16px;transition:none; }
+#login-panel .field-help { margin-top:20px; }
 body.login-open #login-trigger { display:none; }
 /* Labels stay outside the fields: a <label> wrapping an <input> makes some
    Android WebViews activate the field twice and dismiss the keyboard. */
 [data-login-form] > label { display:block;margin:0 0 8px;font-size:13px;color:var(--muted); }
 [data-login-form] > input { display:block;width:100%;margin:0 0 16px; }
 @media (max-width:760px), (hover:none) and (pointer:coarse) {
+  #login-panel { padding:36px 18px 48px; }
+  #login-panel .login-card { padding:28px 24px; }
   /* Solid surface keeps mobile WebKit keyed fields out of compositing. */
   .login-card { background:#FBFCFE;-webkit-backdrop-filter:none;backdrop-filter:none; }
 }

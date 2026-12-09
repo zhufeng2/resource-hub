@@ -43,14 +43,16 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(self.mail.call_args.args[0], 'reader@example.com')
         denied = self.register(code, is_admin=True, daily_limit=10000)
         self.assertEqual(denied.status_code, 400)
-        response = self.register(code, email=' READER@example.com ')
+        short = self.register(code, password='12345')
+        self.assertEqual(short.status_code, 400, short.text)
+        response = self.register(code, email=' READER@example.com ', password='123456')
         self.assertEqual(response.status_code, 201, response.text)
-        user = self.store.login('reader', PASSWORD)
+        user = self.store.login('reader', '123456')
         self.assertEqual((user['email'], user['is_admin'], user['daily_limit']),
                          ('reader@example.com', 0, self.settings.default_limit))
-        self.assertNotEqual(user['password'], PASSWORD)
+        self.assertNotEqual(user['password'], '123456')
         self.assertEqual(self.register(code, username='reader2').status_code, 400)
-        self.headers = self.web_login('reader')
+        self.headers = self.web_login('reader', '123456')
         session = self.client.get('/api/session').json()
         self.assertEqual(session['email'], 'reader@example.com')
         self.assertFalse(session['can_manage_users'])
@@ -86,6 +88,7 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(self.register(code).status_code, 400)
         with self.store.connection(True) as db:
             db.execute('UPDATE email_codes SET expires=9999999999')
+        self.client.cookies.clear()
         self.headers['X-CSRF-Token'] = self.client.get('/api/session').json()['csrf']
         self.assertEqual(self.register(code).status_code, 400)
         self.assertIsNone(self.store.login('reader', PASSWORD))
