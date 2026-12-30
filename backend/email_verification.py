@@ -81,7 +81,16 @@ class VerificationMailer:
             await asyncio.wait_for(self.slots.acquire(), timeout=2)
         except asyncio.TimeoutError:
             raise ValueError('mail busy') from None
+
+        async def _run():
+            try:
+                await asyncio.to_thread(self._send, recipient, code)
+            finally:
+                self.slots.release()
+
+        task = asyncio.create_task(_run())
         try:
-            await asyncio.to_thread(self._send, recipient, code)
-        finally:
-            self.slots.release()
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise

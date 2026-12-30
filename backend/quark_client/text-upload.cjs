@@ -33,7 +33,9 @@ async function uploadText(client, pre, bytes, {request=requestOss}={}) {
   if(!/^[a-z0-9][a-z0-9-]{1,62}$/.test(pre.bucket)||base.search)throw new Error('invalid_upload_bucket');
   if(base.hostname==='pds.quark.cn')base.hostname=pre.bucket+'.'+base.hostname;
   if(!base.hostname.startsWith(pre.bucket+'.'))throw new Error('invalid_upload_bucket');
-  const objectUrl=new URL('/'+pre.obj_key.split('/').map(encodeURIComponent).join('/'),base);
+  const objectUrl=new URL(base.origin);
+  objectUrl.pathname='/'+pre.obj_key.split('/').map(encodeURIComponent).join('/');
+  if(objectUrl.origin!==base.origin)throw new Error('invalid_upload_bucket');
   const resource='/'+pre.bucket+'/'+pre.obj_key;
   async function signed(method, query, content, mime, extra={}) {
     const headers={'Content-Type':mime,'Content-Length':content.length,'x-oss-date':new Date().toUTCString(),...extra};
@@ -46,6 +48,7 @@ async function uploadText(client, pre, bytes, {request=requestOss}={}) {
     if(typeof result.data?.auth_key!=='string')throw new Error('invalid_upload_auth');
     headers.Authorization=result.data.auth_key;
     const url=new URL(objectUrl);url.search=new URLSearchParams(query).toString();
+    if(url.origin!==base.origin)throw new Error('invalid_upload_bucket');
     return request(url,method,headers,content);
   }
   const part=await signed('PUT',{partNumber:'1',uploadId:pre.upload_id},bytes,'text/plain');

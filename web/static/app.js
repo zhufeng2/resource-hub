@@ -54,9 +54,13 @@ function clearSession(){
   state.search=null;
   state.cache.clear();
   state.checks.clear();
+  state.savedPrefs={...defaults,theme:window.ResourceTheme?.preference||defaults.theme};
+  state.prefs=clone(state.savedPrefs);
   setMenu(false);
   for(const id of ['account-dialog','modal'])if($(id).open)$(id).close();
   identity();
+  renderSettings();
+  theme(state.prefs.theme);
   renderHistory();
   if(location.pathname==='/profile')showHome();
   if(document.body.classList.contains('has-results')){
@@ -69,9 +73,17 @@ function refreshSession(){
   if(sessionRefresh&&sessionRefreshOwner===owner)return sessionRefresh;
   const request=api('/api/session').then(data=>{
     if(state.csrf!==owner)return;
-    if(state.user&&(!data.username||owner!==data.csrf))clearSession();
+    const switched=!!state.user&&(!data.username||owner!==data.csrf);
+    const ownerChanged=switched||(!state.user&&!!data.username);
+    if(switched)clearSession();
     state.user=data.username?data:null;
     state.csrf=data.csrf;
+    if(ownerChanged){
+      state.savedPrefs={...defaults,theme:window.ResourceTheme?.preference||defaults.theme,...(state.user?.preferences||{})};
+      if(switched||(!pendingJob&&!pendingAction))state.prefs=clone(state.savedPrefs);
+      renderSettings();
+      theme(state.prefs.theme);
+    }
     state.registrationEnabled=!!data.registration_enabled;
     state.passwordResetEnabled=!!data.password_reset_enabled;
     window.ResourceRegistration?.sync();

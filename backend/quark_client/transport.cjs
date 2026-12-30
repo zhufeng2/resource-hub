@@ -27,7 +27,7 @@ class Transport {
   } = {}) {
     const seed = cookies || (cookieFile ? readCookie(cookieFile) : new Map());
     this.cookies = new Map([
-      [PC, seed],
+      [PC, new Map(seed)],
       [SHARE, new Map(seed)],
     ]);
     this.allowWrites = allowWrites === true;
@@ -122,11 +122,15 @@ class Transport {
             }
 
             const code = result?.code;
-            this.onResponse?.({
-              endpoint: name,
-              httpStatus,
-              businessCode: typeof code === 'number' ? code : undefined,
-            });
+            try {
+              this.onResponse?.({
+                endpoint: name,
+                httpStatus,
+                businessCode: typeof code === 'number' ? code : undefined,
+              });
+            } catch {
+              return fail('响应回调处理失败');
+            }
             if (code !== 0) {
               return finish(
                 new ApiError('接口业务状态不是成功 code=0', {

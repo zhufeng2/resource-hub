@@ -20,11 +20,15 @@ def main():
     source = Path(__file__).resolve().parent / 'skills'
     destination = args.skills_dir.expanduser().resolve()
     for name in NAMES:
-        if not (source / name / 'SKILL.md').is_file():
+        src = (source / name).resolve()
+        if not (src / 'SKILL.md').is_file():
             parser.error(f'Missing source skill: {name}')
         target = destination / name
         if target.is_symlink():
             parser.error(f'Refusing to replace symlink: {target}')
+        resolved_target = target.resolve()
+        if resolved_target == src or src in resolved_target.parents or resolved_target in src.parents:
+            parser.error(f'Destination overlaps source skill directory: {target}')
         if target.exists() and not args.update:
             parser.error(f'{target} exists. Use --update to back it up and update.')
         if target.exists() and not target.is_dir():
@@ -39,15 +43,30 @@ def main():
         for name in existing:
             shutil.copytree(destination / name, backup / name)
         print(f'Backup: {backup}')
+    ignore = shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store', '.cache',
+        'node_modules', '.env*', 'credentials.json', 'config.json', '*.sqlite*', '*.db', '*.mcp.key')
     for name in NAMES:
-        # Existing definitions are backed up above. Replace them so obsolete
-        # credential/search scripts cannot survive an upgrade to MCP-only flows.
         target = destination / name
-        if target.exists():
-            shutil.rmtree(target)
-        shutil.copytree(source / name, destination / name, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store', '.cache',
-                            'node_modules', '.env*', 'credentials.json', 'config.json', '*.sqlite*', '*.db', '*.mcp.key'))
+        stage_root = Path(tempfile.mkdtemp(prefix=f'.{name}-stage-', dir=destination))
+        staged = stage_root / name
+        previous = None
+        swapped = False
+        try:
+            shutil.copytree(source / name, staged, ignore=ignore)
+            if target.exists():
+                previous = destination / f'.{name}-previous-{stage_root.name}'
+                target.rename(previous)
+            try:
+                staged.rename(target)
+                swapped = True
+            except Exception:
+                if previous and previous.exists() and not target.exists():
+                    previous.rename(target)
+                raise
+        finally:
+            shutil.rmtree(stage_root, ignore_errors=True)
+            if swapped and previous and previous.exists():
+                shutil.rmtree(previous, ignore_errors=True)
         print(f'Installed: {destination / name}')
     print('Open a new chat to load the skill. Connect Resource Hub MCP; bind Quark in your website profile.')
 

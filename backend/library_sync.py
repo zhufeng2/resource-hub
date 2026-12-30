@@ -45,7 +45,7 @@ def metadata(value, media_id):
 
 
 def validate_changes(body):
-    if set(body) != {'changes'} or not isinstance(body['changes'], list) or not 1 <= len(body['changes']) <= 10:
+    if not isinstance(body, dict) or set(body) != {'changes'} or not isinstance(body['changes'], list) or not 1 <= len(body['changes']) <= 10:
         raise ValueError('invalid_changes')
     seen = set()
     for change in body['changes']:

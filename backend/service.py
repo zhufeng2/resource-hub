@@ -61,7 +61,8 @@ class SearchService:
     def page(self, user_id, row, offset=0, limit=20):
         if not row or not row['result'] or time.time() - row['created'] > 86400:
             return {'error': 'search_expired_or_not_found', 'message': '搜索记录已过期或不存在。'}
-        if not 0 <= offset <= 200 or not 1 <= limit <= 200:
+        if (type(offset) is not int or type(limit) is not int
+                or not 0 <= offset <= 200 or not 1 <= limit <= 200):
             return {'error': 'invalid_pagination'}
         result = json.loads(row['result'])
         original = result.pop('results')
@@ -115,7 +116,8 @@ class SearchService:
                     if not (isinstance(row.get('link_check'), dict) and row['link_check'].get('state') == 'bad')]
             dropped = len(rows) - len(kept)
             data['results'] = kept
-            if dropped and isinstance(data.get('available_count'), int):
+            data['dropped_count'] = dropped
+            if dropped and isinstance(data.get('available_count'), int) and not data.get('has_more') and not data.get('offset'):
                 data['available_count'] = max(0, data['available_count'] - dropped)
         data['returned_count'] = len(data['results'])
         note = f'已核验 {len(candidates)} 条链接：{valid} 条有效，{bad} 条失效'
@@ -143,7 +145,7 @@ class SearchService:
             await asyncio.wait_for(self.slots.acquire(), timeout=1)
         except asyncio.TimeoutError:
             return {'error': 'server_busy', 'request_id': request_id, 'message': '服务繁忙，请稍后重试。'}
-        row, owned = None, False
+        row, owned, finished = None, False, False
         try:
             row, owned = self.store.reserve(user['id'], request_id, key)
             if owned:
@@ -158,6 +160,7 @@ class SearchService:
                 result['query'] = query
                 result['options'] = {k: v for k, v in options.items() if k != 'refresh'}
                 self.store.finish(row['id'], result)
+                finished = True
             return self.page(user['id'], self.store.search(user['id'], row['id']))
         except ValueError as exc:
             messages = {'daily_limit_reached': '今日搜索额度已用完，明天再来。',
@@ -170,6 +173,8 @@ class SearchService:
         except Exception:
             return {'error': 'search_failed', 'request_id': request_id, 'message': '搜索暂时不可用，本次不扣额度。'}
         finally:
-            if row and owned:
-                self.store.fail(row['id'])
-            self.slots.release()
+            try:
+                if row and owned and not finished:
+                    self.store.fail(row['id'])
+            finally:
+                self.slots.release()

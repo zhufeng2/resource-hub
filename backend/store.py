@@ -21,6 +21,20 @@ MCP_TOKEN_DAYS = 7
 MIN_PASSWORD_LENGTH = 6
 MAX_PASSWORD_LENGTH = 256
 PASSWORD_LENGTH_ERROR = f'密码需为 {MIN_PASSWORD_LENGTH}–{MAX_PASSWORD_LENGTH} 个字符'
+OAUTH_SCOPES = ('search', 'drive:read', 'drive:write')
+ALL_OAUTH_SCOPE = ' '.join(OAUTH_SCOPES)
+
+
+def normalize_scopes(raw, default='search'):
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if not isinstance(raw, str):
+        raise ValueError('invalid_scope')
+    parts = raw.split()
+    if not parts or any(part not in OAUTH_SCOPES for part in parts):
+        raise ValueError('invalid_scope')
+    seen = set(parts)
+    return ' '.join(scope for scope in OAUTH_SCOPES if scope in seen)
 
 
 class UserChanged(ValueError):
@@ -83,10 +97,12 @@ class Store:
                     id TEXT PRIMARY KEY, params TEXT NOT NULL, expires REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS codes (
                     hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, client_id TEXT NOT NULL,
-                    redirect TEXT NOT NULL, challenge TEXT NOT NULL, resource TEXT NOT NULL, expires REAL NOT NULL);
+                    redirect TEXT NOT NULL, challenge TEXT NOT NULL, resource TEXT NOT NULL, expires REAL NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'search');
                 CREATE TABLE IF NOT EXISTS tokens (
                     hash TEXT PRIMARY KEY, kind TEXT NOT NULL, user_id INTEGER NOT NULL,
-                    client_id TEXT NOT NULL, resource TEXT NOT NULL, family TEXT NOT NULL, expires REAL NOT NULL);
+                    client_id TEXT NOT NULL, resource TEXT NOT NULL, family TEXT NOT NULL, expires REAL NOT NULL,
+                    scope TEXT NOT NULL DEFAULT 'search');
                 CREATE TABLE IF NOT EXISTS mcp_token_secrets (
                     hash TEXT PRIMARY KEY, ciphertext BLOB NOT NULL);
                 CREATE TRIGGER IF NOT EXISTS delete_mcp_token_secret AFTER DELETE ON tokens
@@ -114,11 +130,19 @@ class Store:
                     user_id INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, ciphertext BLOB NOT NULL,
                     allow_writes INTEGER NOT NULL DEFAULT 0, updated REAL NOT NULL);
             ''')
+        with self.connection(True) as db:
             columns = {r['name'] for r in db.execute('PRAGMA table_info(users)')}
             if 'is_admin' not in columns:
                 db.execute('ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0')
             if 'email' not in columns:
                 db.execute('ALTER TABLE users ADD COLUMN email TEXT')
+            code_cols = {r['name'] for r in db.execute('PRAGMA table_info(codes)')}
+            if 'scope' not in code_cols:
+                db.execute("ALTER TABLE codes ADD COLUMN scope TEXT NOT NULL DEFAULT 'search'")
+            token_cols = {r['name'] for r in db.execute('PRAGMA table_info(tokens)')}
+            if 'scope' not in token_cols:
+                db.execute("ALTER TABLE tokens ADD COLUMN scope TEXT NOT NULL DEFAULT 'search'")
+                db.execute("UPDATE tokens SET scope=? WHERE client_id='dsh-cli'", (ALL_OAUTH_SCOPE,))
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS users_email ON users(email) WHERE email IS NOT NULL')
             db.execute('''CREATE TABLE IF NOT EXISTS email_codes (
                 key TEXT PRIMARY KEY, code_hash TEXT NOT NULL, expires REAL NOT NULL,
@@ -183,12 +207,13 @@ class Store:
             if not db.execute('SELECT 1 FROM users WHERE id=? AND enabled=1', (user_id,)).fetchone():
                 raise ValueError('account_disabled')
             binding_id = secrets.token_hex(16)
+            updated = time.time()
             encrypted = self.quark_cipher(create=True).encrypt(json.dumps({
                 'user_id': user_id, 'binding_id': binding_id, 'cookie': cookie}).encode())
             # Rebinding creates a new namespace: old operations cannot run on a new account.
             db.execute('INSERT OR REPLACE INTO quark_accounts VALUES(?,?,?,?,?)',
-                       (user_id, binding_id, encrypted, 1, time.time()))
-        return self.quark_account(user_id)
+                       (user_id, binding_id, encrypted, 1, updated))
+        return {'id': binding_id, 'updated_at': updated}
 
     def unbind_quark(self, user_id):
         with self.connection(True) as db:
@@ -567,10 +592,11 @@ class Store:
             if not row or not db.execute('SELECT id FROM users WHERE id=? AND enabled=1', (user_id,)).fetchone():
                 raise ValueError('授权请求已失效')
             p = json.loads(row['params'])
+            granted_scope = normalize_scopes(p.get('scope') or 'search')
             db.execute('DELETE FROM tickets WHERE id=?', (digest(ticket),))
-            db.execute('INSERT INTO codes VALUES(?,?,?,?,?,?,?)', (
+            db.execute('INSERT INTO codes VALUES(?,?,?,?,?,?,?,?)', (
                 digest(code), user_id, p['client_id'], p['redirect_uri'],
-                p['code_challenge'], p['resource'], time.time() + 120))
+                p['code_challenge'], p['resource'], time.time() + 120, granted_scope))
         return code, p
 
     def exchange(self, params, resource):
@@ -595,24 +621,39 @@ class Store:
                         or row['resource'] != resource):
                     raise ValueError('invalid_grant')
                 family, table = row['family'], 'tokens'
+            refresh_scope = normalize_scopes(row['scope'])
+            access_scope = refresh_scope
+            requested = params.get('scope')
+            if requested:
+                requested_scope = normalize_scopes(requested)
+                if not set(requested_scope.split()).issubset(set(refresh_scope.split())):
+                    raise ValueError('invalid_scope')
+                access_scope = requested_scope
             if not db.execute('SELECT id FROM users WHERE id=? AND enabled=1', (row['user_id'],)).fetchone():
                 raise ValueError('invalid_grant')
             if table == 'tokens':
                 db.execute('DELETE FROM tokens WHERE family=?', (family,))
             else:
                 db.execute('DELETE FROM codes WHERE hash=?', (row['hash'],))
-            for raw, kind, ttl in ((access, 'access', 3600), (refresh, 'refresh', 30 * 86400)):
-                db.execute('INSERT INTO tokens VALUES(?,?,?,?,?,?,?)', (
-                    digest(raw), kind, row['user_id'], row['client_id'], resource, family, now + ttl))
+            for raw, kind, ttl, token_scope in (
+                (access, 'access', 3600, access_scope),
+                (refresh, 'refresh', 30 * 86400, refresh_scope),
+            ):
+                db.execute('INSERT INTO tokens VALUES(?,?,?,?,?,?,?,?)', (
+                    digest(raw), kind, row['user_id'], row['client_id'], resource, family, now + ttl, token_scope))
         return {'access_token': access, 'token_type': 'Bearer', 'expires_in': 3600,
-                'refresh_token': refresh, 'scope': 'search'}
+                'refresh_token': refresh, 'scope': access_scope}
 
     def authenticate(self, token, resource):
         with self.connection() as db:
-            row = db.execute('''SELECT u.* FROM tokens t JOIN users u ON t.user_id=u.id
+            row = db.execute('''SELECT u.*, t.scope AS token_scope FROM tokens t JOIN users u ON t.user_id=u.id
                 WHERE t.hash=? AND t.kind='access' AND t.expires>? AND t.resource=? AND u.enabled=1''',
                 (digest(token), time.time(), resource)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            user = dict(row)
+            user['scope'] = user.pop('token_scope')
+            return user
 
     def mcp_token_cipher(self, create=False):
         key_path = self.path.with_name(self.path.name + '.mcp.key')
@@ -655,9 +696,9 @@ class Store:
             encrypted = self.mcp_token_cipher(create=True).encrypt(raw.encode())
             # One active CLI token per account; reissuing rotates the old one.
             db.execute("DELETE FROM tokens WHERE user_id=? AND client_id='dsh-cli'", (row['id'],))
-            db.execute('INSERT INTO tokens VALUES(?,?,?,?,?,?,?)', (
+            db.execute('INSERT INTO tokens VALUES(?,?,?,?,?,?,?,?)', (
                 digest(raw), 'access', row['id'], 'dsh-cli', resource,
-                secrets.token_urlsafe(24), time.time() + days * 86400))
+                secrets.token_urlsafe(24), time.time() + days * 86400, ALL_OAUTH_SCOPE))
             db.execute('INSERT INTO mcp_token_secrets VALUES(?,?)', (digest(raw), encrypted))
         return raw
 

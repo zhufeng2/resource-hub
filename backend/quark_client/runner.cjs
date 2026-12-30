@@ -1,6 +1,7 @@
 'use strict';
 // One isolated process per call; never use a global account or accept a cookieFile.
 const fs = require('node:fs');
+const path = require('node:path');
 const { QuarkClient } = require('./index.cjs');
 const { fileSummary } = require('./output.cjs');
 const { filename, id } = require('./validation.cjs');
@@ -10,13 +11,88 @@ const { resetFolderProgress, resetSummary } = require('./workflows/reset-progres
 const {writeJournal} = require('./journal.cjs');
 const {createText} = require('./workflows/create-text.cjs');
 
+function paging(args = {}) {
+  return { page: args.page ?? 1, size: args.size ?? 50 };
+}
+
+function isPidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+function readLockPid(lockPath) {
+  try {
+    const raw = fs.readFileSync(lockPath, 'utf8').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Number.isInteger(parsed?.pid) && parsed.pid > 0 ? parsed.pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLockActive(lockPath) {
+  if (!fs.existsSync(lockPath)) return false;
+  const pid = readLockPid(lockPath);
+  return pid === null || isPidAlive(pid);
+}
+
+function publishLockAtomic(lockPath, payload) {
+  const dir = path.dirname(lockPath);
+  const tmp = path.join(dir, `.${path.basename(lockPath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`);
+  let tmpExists = false;
+  try {
+    const fd = fs.openSync(tmp, 'wx', 0o600);
+    tmpExists = true;
+    try {
+      fs.writeFileSync(fd, JSON.stringify(payload));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.linkSync(tmp, lockPath);
+    fs.unlinkSync(tmp);
+    tmpExists = false;
+    return true;
+  } catch (error) {
+    if (error?.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    if (tmpExists) {
+      try { fs.unlinkSync(tmp); } catch (cleanupError) { void cleanupError; }
+    }
+  }
+}
+
+function acquireLock(lockPath) {
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(16).slice(2)}`;
+  const payload = { pid: process.pid, startedAt: Date.now(), token };
+  return publishLockAtomic(lockPath, payload) ? { lockPath, token } : null;
+}
+
+function releaseLock(handle) {
+  if (!handle) return;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(handle.lockPath, 'utf8'));
+    if (parsed?.token !== handle.token) return;
+  } catch {
+    return;
+  }
+  try { fs.unlinkSync(handle.lockPath); } catch (unlinkError) { void unlinkError; }
+}
+
 function page(result, args) {
   const list = result.data?.list;
   if (!Array.isArray(list)) throw new Error('invalid_list');
+  const { page: pageNum, size } = paging(args);
   const total = Number(result.metadata?._total ?? result.metadata?.total);
-  return { files: list.map(fileSummary), page: args.page || 1, size: args.size || 50,
+  return { files: list.map(fileSummary), page: pageNum, size,
     total: Number.isFinite(total) ? total : null,
-    has_more: Number.isFinite(total) ? (args.page || 1) * (args.size || 50) < total : list.length === (args.size || 50) };
+    has_more: Number.isFinite(total) ? pageNum * size < total : list.length === size };
 }
 
 async function dispatch(input, createClient = options => new QuarkClient(options)) {
@@ -32,25 +108,33 @@ async function dispatch(input, createClient = options => new QuarkClient(options
       const data = result.data || {};
       return { total: data.total_capacity ?? null, used: data.use_capacity ?? null };
     }
-    case 'list': return page(await client.files.list(a), a);
-    case 'search': return { ...page(await client.files.search(a.query, a), a), verification: 'live_verified' };
+    case 'list': {
+      const q = { ...a, ...paging(a) };
+      return page(await client.files.list(q), q);
+    }
+    case 'search': {
+      const q = { ...a, ...paging(a) };
+      return { ...page(await client.files.search(q.query, q), q), verification: 'live_verified' };
+    }
     case 'info': return { file: fileSummary(await client.files.getInfo(a.fid)) };
     case 'share': {
       const pwdId = client.shares.parseUrl(a.shareUrl);
       const token = await client.shares.getToken({ pwdId, passcode: a.passcode || '' });
-      return page(await client.shares.list({ ...a, pwdId, stoken: token.stoken }), a);
+      const q = { parentFid: a.parentFid, fullPath: a.fullPath, ...paging(a) };
+      return page(await client.shares.list({ ...q, pwdId, stoken: token.stoken }), q);
     }
     case 'operation': {
       // Status must remain queryable after an interrupted worker leaves a lock.
       const r = JSON.parse(fs.readFileSync(input.journal, 'utf8'));
-      if(r.kind==='reset_progress')return {...resetSummary(r),locked:fs.existsSync(input.journal+'.lock')};
+      const locked = isLockActive(input.journal + '.lock');
+      if(r.kind==='reset_progress')return {...resetSummary(r),locked};
       let status = r.taskStatus ?? null;
       if (r.taskId && r.phase !== 'verified') status = (await client.tasks.get(r.taskId)).data?.status ?? null;
       return { phase: r.phase, task_status: status, file: r.savedFile || null, files: r.savedFiles || null,
         content_verified: r.kind==='text' ? r.phase==='verified' : undefined,
         verification_scope: r.verificationScope, descendants_verified: r.descendantsVerified,
         destination: r.destination, verified: r.phase === 'verified',
-        locked: fs.existsSync(input.journal + '.lock'),
+        locked,
         message: status === 2 && r.phase !== 'verified' ? '任务结束，需用原参数和请求编号续查并核验；若有遗留锁先由管理员核对。' : undefined };
     }
     case 'save':
@@ -61,11 +145,14 @@ async function dispatch(input, createClient = options => new QuarkClient(options
     case 'move':
     case 'create_folder': {
       if (!input.journal) throw new Error('missing_journal');
-      // Cross-worker exclusion. A crash leaves the lock for deliberate inspection.
-      const lock = input.journal + '.lock';
-      let fd;
-      try { fd = fs.openSync(lock, 'wx', 0o600); }
-      catch { return { error: 'operation_busy', message: '原操作正在进行或中断后待核对，请勿更换编号重提。' }; }
+      const opLock = acquireLock(input.journal + '.lock');
+      if (!opLock) return { error: 'operation_busy', message: '原操作正在进行或中断后待核对，请勿更换编号重提。' };
+      const serializesBinding = input.execute === true && input.action !== 'reset_progress';
+      const bindingLock = serializesBinding ? acquireLock(path.join(path.dirname(input.journal), '.mutation.lock')) : null;
+      if (serializesBinding && !bindingLock) {
+        releaseLock(opLock);
+        return { error: 'operation_busy', message: '当前绑定下已有目录写操作进行中，请稍后用原编号重试。' };
+      }
       try {
         if(input.action==='create_text')return await createText(client,a,input.journal,input.execute===true);
         if(input.action==='reset_progress')return await resetFolderProgress(client,a,input.journal,input.execute===true);
@@ -93,7 +180,10 @@ async function dispatch(input, createClient = options => new QuarkClient(options
           return { phase: r.phase, file: r.savedFile };
         }
         return await saveOneFile(client, { ...a, journalFile: input.journal, execute: input.execute === true });
-      } finally { fs.closeSync(fd); fs.unlinkSync(lock); }
+      } finally {
+        releaseLock(bindingLock);
+        releaseLock(opLock);
+      }
     }
     default: throw new Error('unsupported_action');
   }

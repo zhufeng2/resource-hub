@@ -35,6 +35,44 @@ async function poll(client, r, journal) {
   r.phase = 'task-finished'; write(journal, r);
 }
 
+async function submitShareTransfer(client, {pwdId, stoken, sourceParentFid, toParentFid, files, journal, record}) {
+  write(journal, record, true);
+  const submitted = await client.shares.submitSave({pwdId, stoken, sourceParentFid, toParentFid, files});
+  if (!submitted.data?.task_id) throw new Error('missing_task_id');
+  record.taskId = submitted.data.task_id;
+  record.intervalMs = submitted.metadata?.tq_gap;
+  record.phase = 'submitted';
+  write(journal, record);
+  return record;
+}
+
+async function pollShareTransfer(client, r, journal, expectedCount) {
+  if (r.savedFids) return;
+  const task = await client.tasks.wait(r.taskId, {maxAttempts: 3, intervalMs: r.intervalMs,
+    onUpdate: result => {r.taskStatus = result.data?.status; write(journal, r);}});
+  const fids = task.data?.save_as?.save_as_top_fids;
+  if (!Array.isArray(fids) || fids.length !== expectedCount || new Set(fids).size !== fids.length)
+    throw new Error('unexpected_saved_entries');
+  r.taskFinished = true;
+  r.taskStatus = task.data?.status;
+  r.savedFids = fids.map(String);
+  r.phase = 'task-finished';
+  write(journal, r);
+}
+
+async function verifyShareTargets(client, r, expectedSources) {
+  const targets = expectedSources.length === 1 && !client.files.getManyInfos
+    ? [await client.files.getInfo(r.savedFids[0])]
+    : await client.files.getManyInfos(r.savedFids);
+  const after = await client.folders.readChildren(r.destination);
+  const valid = targets.length === expectedSources.length && expectedSources.every(s => targets.filter(f =>
+    f.file_name === s.file_name && f.file_type === s.file_type && String(f.pdir_fid) === r.destination &&
+    (s.file_type === 0 || Number(f.size) === Number(s.size)) &&
+    r.savedFids.includes(String(f.fid)) && !r.beforeFids.includes(String(f.fid)) &&
+    after.some(item => String(item.fid) === String(f.fid))).length === 1);
+  return {valid, targets};
+}
+
 async function manage(client, action, a, journal, execute = false) {
   const fids = selectedIds(action === 'rename' ? [a.fid] : a.fids);
   if (action === 'rename') filename(a.name);
@@ -115,23 +153,14 @@ async function saveEntries(client, a, journal, execute = false) {
       destination: a.toParentFid, includes_directories: source.some(f => f.file_type === 0)};
     r = {kind: 'save_entries', plan, phase: 'submitting', destination: a.toParentFid,
       source: source.map(fileSummary), beforeFids: before.map(f => String(f.fid))};
-    write(journal, r, true);
-    const submitted = await client.shares.submitSave({pwdId, stoken: token.stoken,
-      sourceParentFid: a.sourceParentFid, toParentFid: a.toParentFid,
-      files: source.map(f => ({fid: String(f.fid), token: f.share_fid_token}))});
-    if (!submitted.data?.task_id) throw new Error('missing_task_id');
-    r.taskId = submitted.data.task_id; r.intervalMs = submitted.metadata?.tq_gap; r.phase = 'submitted'; write(journal, r);
+    await submitShareTransfer(client, {pwdId, stoken: token.stoken, sourceParentFid: a.sourceParentFid,
+      toParentFid: a.toParentFid, files: source.map(f => ({fid: String(f.fid), token: f.share_fid_token})),
+      journal, record: r});
   }
   if (!r.taskId && !r.savedFids) return uncertain();
-  await poll(client, r, journal);
+  await pollShareTransfer(client, r, journal, r.source.length);
   if (!r.savedFids) return uncertain();
-  const targets = await client.files.getManyInfos(r.savedFids);
-  const after = await client.folders.readChildren(r.destination);
-  const valid = targets.length === r.source.length && r.source.every(s => targets.filter(f =>
-    f.file_name === s.file_name && f.file_type === s.file_type && String(f.pdir_fid) === r.destination &&
-    (s.file_type === 0 || Number(f.size) === Number(s.size)) &&
-    r.savedFids.includes(String(f.fid)) && !r.beforeFids.includes(String(f.fid)) &&
-    after.some(item => String(item.fid) === String(f.fid))).length === 1);
+  const {valid, targets} = await verifyShareTargets(client, r, r.source);
   if (!valid) return {...uncertain(), phase: r.phase};
   r.savedFiles = targets.map(fileSummary); r.phase = 'verified';
   // Native directory transfer: verify selected top-level entries, do not assert a recursive audit.
@@ -139,4 +168,4 @@ async function saveEntries(client, a, journal, execute = false) {
   r.descendantsVerified = r.source.some(f => f.file_type === 0) ? false : null;
   write(journal, r); return summary(r);
 }
-module.exports = {manage, saveEntries};
+module.exports = {manage, saveEntries, submitShareTransfer, pollShareTransfer, verifyShareTargets};

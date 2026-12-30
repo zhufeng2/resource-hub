@@ -12,15 +12,31 @@ class FoldersApi {
     if (!Number.isSafeInteger(maxPages) || maxPages < 1 || maxPages > 100)
       throw new Error('目录分页上限范围为 1..100');
     const items = [];
+    const seen = new Set();
+    let knownTotal = null;
     for (let page = 1; page <= maxPages; page++) {
       const result = await this.files.list({ parentFid, page, size: 100 });
       const list = result.data?.list;
       if (!Array.isArray(list)) throw new Error('目录列表结构异常');
-      items.push(...list);
-      const total = result.metadata?._total;
-      if (Number.isFinite(total)) {
-        if (page * 100 >= total) return items;
-        if (!list.length) throw new Error('目录提前返回空页，总数尚未覆盖；停止判断');
+      const before = items.length;
+      for (const item of list) {
+        const key = item?.fid !== undefined && item?.fid !== null ? String(item.fid) : '';
+        if (!key) throw new Error('目录条目缺少 fid');
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push(item);
+      }
+      const rawTotal = result.metadata?._total ?? result.metadata?.total;
+      const hasTotal = rawTotal !== undefined && rawTotal !== null && rawTotal !== '';
+      if (hasTotal) {
+        const total = Number(rawTotal);
+        if (!Number.isSafeInteger(total) || total < 0) throw new Error('目录总数异常');
+        knownTotal = total;
+      }
+      if (knownTotal !== null) {
+        if (items.length >= knownTotal) return items;
+        if (!list.length || items.length === before || list.length < 100)
+          throw new Error('目录提前返回空页或不完整页，总数尚未覆盖；停止判断');
       } else if (list.length < 100) return items;
     }
     throw new Error('目录分页未读完，不能安全判断对象不存在');

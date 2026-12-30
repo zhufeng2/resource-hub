@@ -61,24 +61,54 @@ async function resetFolderProgress(client,a,journal,execute=false,{sleep=ms=>new
     persist(journal,r,true);
   }
   if(!execute)return resetSummary(r);
+  async function validateItemScope(item) {
+    const file=await client.files.getInfo(item.fid);
+    if(!isVideo(file)||file.file_name!==item.name)return {ok:false,file};
+    try{await checkScope(client,file,a.folderFid,deadline);}
+    catch(error){if(error.message==='work_budget')return {budget:true,file};return {ok:false,file};}
+    if(!plan.includeSubfolders&&String(file.pdir_fid)!==a.folderFid)return {ok:false,file};
+    return {ok:true,file};
+  }
+  if(r.phase==='scope_changed') {
+    const legacy=!r.scopeChangedFid;
+    const done=new Set(Array.isArray(r.scopeRechecked)?r.scopeRechecked:[]);
+    const toRecheck=legacy
+      ? r.items.filter(i=>!['verified','skipped'].includes(i.state)&&!done.has(i.fid))
+      : r.items.filter(i=>i.fid===r.scopeChangedFid);
+    for(const item of toRecheck) {
+      const check=await validateItemScope(item);
+      if(!check.ok){persist(journal,r);return resetSummary(r);}
+      if(legacy){done.add(item.fid);r.scopeRechecked=[...done];persist(journal,r);}
+    }
+    delete r.scopeChangedFid;
+    delete r.scopeRechecked;
+    r.phase='in_progress';
+    persist(journal,r);
+  }
   // Three workers share one journal and finish before releasing its exclusive lock.
   // Python automatically continues slices; MCP clients submit the folder only once.
-  const pendingItems=r.items.filter(i=>!['verified','skipped'].includes(i.state)).slice(0,maxItems);
-  let cursor=0, stopped=false;
+  const pendingItems=r.items.filter(i=>!['verified','skipped'].includes(i.state))
+    .sort((x,y)=>(x.lastScheduled||0)-(y.lastScheduled||0)||((x.state==='queued'?0:1)-(y.state==='queued'?0:1)))
+    .slice(0,maxItems);
+  let cursor=0, worked=0, stopped=false, scopeChanged=false;
+  const interrupted=[];
   async function processItem(item) {
-    const file=await client.files.getInfo(item.fid);
-    if(!isVideo(file)||file.file_name!==item.name){r.phase='scope_changed';stopped=true;persist(journal,r);return;}
-    try{await checkScope(client,file,a.folderFid,deadline);}
-    catch(error){if(error.message==='work_budget')return;r.phase='scope_changed';stopped=true;persist(journal,r);return;}
-    if(!plan.includeSubfolders&&String(file.pdir_fid)!==a.folderFid){r.phase='scope_changed';stopped=true;persist(journal,r);return;}
+    const prevSeq=item.lastScheduled||0;
+    item.lastScheduled=(r.scheduleSeq=(r.scheduleSeq||0)+1);
+    persist(journal,r);
+    const check=await validateItemScope(item);
+    if(check.budget){interrupted.push({item,prevSeq});return;}
+    if(!check.ok){scopeChanged=true;r.scopeChangedFid=item.fid;r.phase='scope_changed';stopped=true;persist(journal,r);return;}
+    const file=check.file;
+    let didWork=false;
     if(item.state==='queued') {
       const before=progressSummary(file);
       if(typeof before.durationSeconds!=='number'||before.durationSeconds<=0){
-        item.state='skipped';item.reason='invalid_duration';persist(journal,r);return;
+        item.state='skipped';item.reason='invalid_duration';worked++;persist(journal,r);return;
       }
-      if(before.positionSeconds===0){item.state='verified';item.afterSeconds=0;persist(journal,r);return;}
-      if(Date.now()>deadline||stopped)return;
-      item.beforeSeconds=before.positionSeconds;item.state='submitting';r.phase='in_progress';persist(journal,r);
+      if(before.positionSeconds===0){item.state='verified';item.afterSeconds=0;worked++;persist(journal,r);return;}
+      if(Date.now()>deadline||stopped){interrupted.push({item,prevSeq});return;}
+      item.beforeSeconds=before.positionSeconds;item.state='submitting';r.phase='in_progress';didWork=true;worked++;persist(journal,r);
       // Same interface as research/examples/set-progress.cjs: one report, then readbacks.
       await client.playback.setPosition({fid:item.fid,seconds:0});
       item.state='submitted';persist(journal,r);
@@ -87,10 +117,11 @@ async function resetFolderProgress(client,a,journal,execute=false,{sleep=ms=>new
     for(let attempt=0;attempt<4&&Date.now()<deadline;attempt++) {
       await sleep(attempt===0?1000:2000);
       const after=await client.playback.getProgress(item.fid);
-      item.afterSeconds=after.positionSeconds;item.readbackAttempts=(item.readbackAttempts||0)+1;
+      item.afterSeconds=after.positionSeconds;item.readbackAttempts=(item.readbackAttempts||0)+1;didWork=true;worked++;
       if(after.positionSeconds===0){item.state='verified';persist(journal,r);break;}
       persist(journal,r);
     }
+    if(!didWork&&item.state!=='verified'&&item.state!=='skipped')interrupted.push({item,prevSeq});
   }
   const workers=await Promise.allSettled(Array.from({length:concurrency},async()=>{
     while(!stopped&&cursor<pendingItems.length&&Date.now()<deadline) {
@@ -98,9 +129,10 @@ async function resetFolderProgress(client,a,journal,execute=false,{sleep=ms=>new
       try {await processItem(item);} catch(error) {stopped=true;throw error;}
     }
   }));
+  if(worked>0&&interrupted.length){for(const entry of interrupted)entry.item.lastScheduled=entry.prevSeq;persist(journal,r);}
   const failure=workers.find(w=>w.status==='rejected');
   if(failure)throw failure.reason;
-  if(r.phase==='scope_changed')return resetSummary(r);
+  if(scopeChanged)return resetSummary(r);
   const pending=r.items.some(i=>!['verified','skipped'].includes(i.state));
   r.phase=pending?'in_progress':r.items.some(i=>i.state==='skipped')?'partial':'verified';
   persist(journal,r);return resetSummary(r);

@@ -17,6 +17,7 @@ main() {
     return 2
   fi
   force=${1:-}
+  unset CDPATH
   project_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
   cd -- "$project_root"
   for command in git docker flock mktemp sed cmp; do

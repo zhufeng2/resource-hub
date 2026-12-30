@@ -98,7 +98,7 @@ function confirmDeleteUser(user){
     event.preventDefault();if(confirm.value!==user.username||state.csrf!==owner)return;submit.disabled=true;
     try{
       await api('/api/users/'+encodeURIComponent(user.id),{method:'DELETE',body:JSON.stringify({username:confirm.value})});
-      if(state.csrf!==owner)return;closeModal();await loadUsers();toast('账号已删除');
+      if(state.csrf!==owner)return;if(form.isConnected&&$('modal').open)closeModal();await loadUsers();toast('账号已删除');
     }catch(error){if(state.csrf===owner){toast(message(error));submit.disabled=confirm.value!==user.username;}}
   });
   openModal('删除账号',form);

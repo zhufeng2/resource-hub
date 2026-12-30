@@ -5,6 +5,9 @@
 document.addEventListener('DOMContentLoaded', () => {
   const form = document.querySelector('form[action="/oauth/authorize"]');
   if (!form) return;
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) delete form.dataset.submitting;
+  });
   form.addEventListener('submit', (event) => {
     if (form.dataset.submitting === '1') {
       event.preventDefault();

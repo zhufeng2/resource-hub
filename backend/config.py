@@ -19,7 +19,7 @@ class Settings:
 
     @property
     def secure(self):
-        return self.base_url.startswith('https://')
+        return urlsplit(self.base_url).scheme == 'https'
 
     def __post_init__(self):
         parts = urlsplit(self.base_url)

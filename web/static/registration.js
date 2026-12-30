@@ -7,7 +7,7 @@
     form.querySelector('button[type=submit]').disabled=recoveryUnavailable;
     form.querySelector('[data-auth-toggle]').hidden=resetting||!state.registrationEnabled;
     const send=form.querySelector('[data-send-code]');
-    send.disabled=!!send.dataset.cooldown||recoveryUnavailable;
+    send.disabled=!!send.dataset.cooldown||!!send.dataset.pending||recoveryUnavailable;
     form.closest('.login-card').querySelector('[data-auth-help]').textContent=resetting
       ? recoveryReady()?'无验证邮箱的测试账号请联系管理员':'邮箱找回暂不可用，请联系管理员'
       : '需要帮助？请联系管理员';
@@ -49,14 +49,16 @@
     tick();
   }
   async function sendCode(form, button){
+    if(button.dataset.pending||button.dataset.cooldown)return;
     const input=form.querySelector('[name=email]');
     if(!input.reportValidity())return;
     const mode=form.dataset.mode;
-    button.disabled=true;
+    button.dataset.pending='true';syncAvailability(form);
     try{
       const result=await post(mode==='reset'?'/api/password/reset/code':'/api/register/code',{email:input.value});
       countdown(button,form);toast(result.message);
-    }catch(error){button.disabled=false;toast(message(error));}
+    }catch(error){toast(message(error));}
+    finally{delete button.dataset.pending;syncAvailability(form);}
   }
   function sync(){
     if(!state.registrationEnabled&&loginForm.dataset.mode==='register')setMode(loginForm,false);

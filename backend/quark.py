@@ -4,7 +4,16 @@ import json
 import os
 from pathlib import Path
 import re
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 from cryptography.fernet import InvalidToken
 
@@ -18,6 +27,8 @@ class QuarkError(Exception):
 def validate_cookie(value):
     if not isinstance(value, str) or not 1 <= len(value) <= 12000:
         raise QuarkError('invalid_cookie', '请填写一整行有效的夸克 Cookie。')
+    if '\r' in value or '\n' in value:
+        raise QuarkError('invalid_cookie', 'Cookie 格式不正确，不接受换行或完整请求报文。')
     value = re.sub(r'^Cookie:\s*', '', value.strip(), flags=re.I)
     parts = value.split(';')
     if any(not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+=[\x20-\x7e]*", part.strip())
@@ -103,6 +114,76 @@ class QuarkService:
             raise QuarkError('quark_not_bound', '尚未绑定夸克账号。', 404)
         return account['cookie']
 
+    @staticmethod
+    def _is_pid_alive(pid):
+        if type(pid) is not int or not 1 <= pid <= 2_147_483_647:
+            return True
+        if os.name == 'nt':
+            import ctypes
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            handle = kernel32.OpenProcess(0x00101000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() != 87
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) != 0
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OverflowError, OSError):
+            return True
+
+    @classmethod
+    def _reclaim_dead_lock(cls, lock_path):
+        """Remove a worker .lock file only if it holds a dead PID; keep manual/empty locks."""
+        try:
+            raw = lock_path.read_text(encoding='utf-8').strip()
+            if not raw:
+                return
+            pid = json.loads(raw).get('pid')
+        except (OSError, ValueError, AttributeError):
+            return
+        if cls._is_pid_alive(pid):
+            return
+        with suppress(FileNotFoundError):
+            lock_path.unlink()
+
+    @contextmanager
+    def process_lock(self, lock_path, busy_message, reclaim_path=None):
+        if fcntl is None and msvcrt is None:
+            raise QuarkError('lock_unavailable', '系统不支持文件锁，无法安全执行写操作。', 503)
+        lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise QuarkError('operation_busy', busy_message, 409) from None
+            else:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    raise QuarkError('operation_busy', busy_message, 409) from None
+            try:
+                if reclaim_path is not None:
+                    self._reclaim_dead_lock(reclaim_path)
+                yield
+            finally:
+                if reclaim_path is not None:
+                    self._reclaim_dead_lock(reclaim_path)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+
     async def run(self, cookie, action, args=None, journal=None, execute=False):
         payload = {'cookie': cookie, 'action': action, 'args': args or {},
                    'journal': str(journal) if journal else None, 'execute': execute}
@@ -187,8 +268,22 @@ class QuarkService:
             if action == 'operation' and not journal.is_file():
                 return {'error': 'operation_not_found', 'message': '当前绑定下没有这条操作记录。'}
             self.inflight[user_id] = self.inflight.get(user_id, 0) + 1
+            ran_worker = False
             try:
-                result = await self.run(account['cookie'], action, args, journal, execute)
+                if journal and action != 'operation':
+                    op_flock = journal.with_name(journal.name + '.flock')
+                    op_lock = journal.with_name(journal.name + '.lock')
+                    with self.process_lock(op_flock, '原操作正在进行中，请勿更换编号重提。', reclaim_path=op_lock):
+                        if execute and action != 'reset_progress':
+                            mutation_flock = journal.parent / '.mutation.flock'
+                            mutation_lock = journal.parent / '.mutation.lock'
+                            with self.process_lock(mutation_flock, '当前绑定下已有目录写操作进行中，请稍后用原编号重试。', reclaim_path=mutation_lock):
+                                result = await self.run(account['cookie'], action, args, journal, execute)
+                        else:
+                            result = await self.run(account['cookie'], action, args, journal, execute)
+                else:
+                    result = await self.run(account['cookie'], action, args, journal, execute)
+                ran_worker = True
                 if reset_job:
                     reset_job['result'] = result
                     if result.get('phase') == 'in_progress' and not result.get('error'):
@@ -201,6 +296,8 @@ class QuarkService:
             finally:
                 if reset_job and not reset_job.get('task'):
                     reset_job['running'] = False
+                    if not ran_worker and self.reset_jobs.get(key) is reset_job:
+                        del self.reset_jobs[key]
                 self.inflight[user_id] -= 1
                 if not self.inflight[user_id]:
                     del self.inflight[user_id]

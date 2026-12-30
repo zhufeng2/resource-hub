@@ -5,12 +5,25 @@ import html
 import logging
 import os
 import re
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from backend.store import LoginRateLimited, MAX_PASSWORD_LENGTH, digest
+from backend.store import (
+    ALL_OAUTH_SCOPE,
+    LoginRateLimited,
+    MAX_PASSWORD_LENGTH,
+    OAUTH_SCOPES,
+    digest,
+    normalize_scopes,
+)
+
+SCOPE_DESCRIPTIONS = {
+    'search': '搜索公开夸克资源并查看本账号配额与历史',
+    'drive:read': '读取你在个人主页绑定的夸克网盘目录、文件详情与任务状态',
+    'drive:write': '修改你绑定的夸克网盘（创建目录/文本、转存、重命名、移动、归零视频观看进度，包含破坏性操作）',
+}
 
 NO_STORE = {'Cache-Control': 'no-store', 'Pragma': 'no-cache'}
 log = logging.getLogger('uvicorn.error')
@@ -31,24 +44,35 @@ def authorization_cookie(ticket):
 
 def callback(uri, params):
     parts = urlsplit(uri)
-    query = parse_qsl(parts.query, keep_blank_values=True) + list(params.items())
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ''))
+    extra = urlencode(params)
+    if parts.query and extra:
+        sep = '' if parts.query.endswith('&') else '&'
+        query = f'{parts.query}{sep}{extra}'
+    else:
+        query = parts.query or extra
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ''))
 
 
-def login_page(ticket, message='', status=200):
+def login_page(ticket, message='', status=200, scopes='search'):
     message, ticket = html.escape(message), html.escape(ticket, quote=True)
+    granted = [s for s in OAUTH_SCOPES if s in set((scopes or 'search').split())] or ['search']
+    scope_items = ''.join(
+        f'<li><strong>{html.escape(s)}</strong>：{html.escape(SCOPE_DESCRIPTIONS[s])}</li>'
+        for s in granted
+    )
     response = HTMLResponse(f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>连接 Resource Hub</title>
 <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
 <link rel="stylesheet" href="/assets/style.css"><link rel="stylesheet" href="/assets/glass.css"><body>
 <header class="header"><a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><span>Resource Hub<span class="brand-caption">资源检索</span></span></a></header>
-<main><section class="login-view"><div class="login-card"><span class="eyebrow">CONNECT YOUR WORKSPACE</span><h1>连接资源搜索</h1>
-<p class="muted">登录后，允许客户端使用此账号搜索资源。若你在个人主页绑定夸克，客户端也可按绑定权限读取网盘；绑定后可按你的要求转存和创建目录。</p>
+<main><section class="login-view"><div class="login-card"><span class="eyebrow">CONNECT YOUR WORKSPACE</span><h1>连接 Resource Hub</h1>
+<p class="muted">本次连接将向客户端授予以下权限：</p>
+<ul class="muted">{scope_items}</ul>
 <p class="form-error" role="alert">{message}</p><form method="post" action="/oauth/authorize" data-login-form>
 <input type="hidden" name="ticket" value="{ticket}">
 <label for="username">用户名或绑定邮箱</label><input id="username" name="username" autocomplete="username" maxlength="254" required>
 <label for="password">密码</label><input id="password" type="password" name="password" autocomplete="current-password" maxlength="256" required>
-<button class="primary full" name="action" value="allow">登录并授权搜索</button>
+<button class="primary full" name="action" value="allow">登录并同意授权</button>
 <button class="text-button full" name="action" value="deny" formnovalidate>取消</button></form>
 <p class="login-help">需要账号或忘记密码？请联系管理员</p></div></section></main><script src="/assets/authorize.js" defer></script></body></html>''',
         # no-referrer makes browser form POSTs send Origin: null, failing our origin check.
@@ -69,7 +93,7 @@ class OAuth:
 
     async def resource_metadata(self, request):
         return JSONResponse({'resource': self.settings.resource,
-            'authorization_servers': [self.settings.base_url], 'scopes_supported': ['search'],
+            'authorization_servers': [self.settings.base_url], 'scopes_supported': list(OAUTH_SCOPES),
             'bearer_methods_supported': ['header'], 'resource_name': 'Resource Hub 搜索'})
 
     async def metadata(self, request):
@@ -79,7 +103,7 @@ class OAuth:
             'registration_endpoint': base + '/oauth/register', 'revocation_endpoint': base + '/oauth/revoke',
             'response_types_supported': ['code'], 'grant_types_supported': ['authorization_code', 'refresh_token'],
             'token_endpoint_auth_methods_supported': ['none'], 'revocation_endpoint_auth_methods_supported': ['none'],
-            'code_challenge_methods_supported': ['S256'], 'scopes_supported': ['search']})
+            'code_challenge_methods_supported': ['S256'], 'scopes_supported': list(OAUTH_SCOPES)})
 
     async def register(self, request):
         if self.limited(request, 'register', 10, 3600):
@@ -104,7 +128,7 @@ class OAuth:
         client_id = self.store.register(redirects)
         return JSONResponse({'client_id': client_id, 'redirect_uris': redirects,
             'token_endpoint_auth_method': 'none', 'grant_types': ['authorization_code', 'refresh_token'],
-            'response_types': ['code'], 'scope': 'search'}, status_code=201, headers=NO_STORE)
+            'response_types': ['code'], 'scope': ALL_OAUTH_SCOPE}, status_code=201, headers=NO_STORE)
 
     async def authorize_get(self, request):
         if self.limited(request, 'authorize', 60):
@@ -119,9 +143,12 @@ class OAuth:
             invalid = 'unsupported_response_type'
         elif p.get('resource') != self.settings.resource:
             invalid = 'invalid_target'
-        elif p.get('scope', 'search') != 'search':
-            invalid = 'invalid_scope'
-        elif (p.get('code_challenge_method') != 'S256'
+        else:
+            try:
+                p['scope'] = normalize_scopes(p.get('scope') or 'search')
+            except ValueError:
+                invalid = 'invalid_scope'
+        if not invalid and (p.get('code_challenge_method') != 'S256'
                 or not re.fullmatch(r'[A-Za-z0-9_-]{43}', p.get('code_challenge', ''))
                 or len(p.get('state', '')) > 1024):
             invalid = 'invalid_request'
@@ -129,7 +156,7 @@ class OAuth:
             return self.redirect(p, error=invalid)
         ticket = self.store.ticket(p)
         log.info('OAuth ticket issued ticket=%s db=%s pid=%s', digest(ticket)[:12], self.store.path, os.getpid())
-        response = login_page(ticket)
+        response = login_page(ticket, scopes=p['scope'])
         response.set_cookie(authorization_cookie(ticket), ticket, max_age=600, httponly=True,
                             secure=self.settings.secure, samesite='lax', path='/oauth/authorize')
         return response
@@ -175,9 +202,9 @@ class OAuth:
         try:
             user = await asyncio.to_thread(self.store.login_with_identifier, identifier, password)
         except LoginRateLimited:
-            return login_page(ticket, '尝试次数过多，请稍后重试', 429)
+            return login_page(ticket, '尝试次数过多，请稍后重试', 429, scopes=p.get('scope', 'search'))
         if not user:
-            return login_page(ticket, '账号或密码错误，或账号已停用', 401)
+            return login_page(ticket, '账号或密码错误，或账号已停用', 401, scopes=p.get('scope', 'search'))
         try:
             code, p = self.store.authorize(ticket, user['id'])
         except ValueError:
@@ -206,14 +233,17 @@ class OAuth:
         if p.get('resource') != self.settings.resource:
             log.warning('OAuth token invalid target client=%s resource=%s db=%s pid=%s', client, p.get('resource'), self.store.path, os.getpid())
             return error('invalid_target')
-        if p.get('scope', 'search') != 'search':
-            log.warning('OAuth token invalid scope client=%s scope=%s', client, p.get('scope'))
-            return error('invalid_scope')
+        if p.get('scope'):
+            try:
+                p['scope'] = normalize_scopes(p['scope'])
+            except ValueError:
+                log.warning('OAuth token invalid scope client=%s scope=%s', client, p.get('scope'))
+                return error('invalid_scope')
         try:
             result = self.store.exchange(p, self.settings.resource)
         except ValueError as exc:
             log.warning('OAuth token rejected grant=%s client=%s reason=%s db=%s pid=%s', p.get('grant_type'), client, exc, self.store.path, os.getpid())
-            return error('invalid_grant')
+            return error('invalid_scope' if str(exc) == 'invalid_scope' else 'invalid_grant')
         log.info('OAuth token issued grant=%s client=%s db=%s pid=%s', p.get('grant_type'), client, self.store.path, os.getpid())
         return JSONResponse(result, headers=NO_STORE)
 

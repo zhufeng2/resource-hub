@@ -4,12 +4,13 @@ const fs = require('node:fs');
 
 /** 只在本地读取一行 Cookie。不记录或打印它。 */
 function readCookie(file) {
-  const raw = fs
+  const text = fs
     .readFileSync(file, 'utf8')
     .replace(/^\uFEFF/, '')
-    .trim()
-    .replace(/^Cookie:\s*/i, '');
-  if (!raw || /[\r\n]/.test(raw)) throw new Error('Cookie 文件应填写一整行请求 Cookie');
+    .replace(/(?:\r\n|\r|\n)$/, '');
+  if (!text || /[\r\n]/.test(text)) throw new Error('Cookie 文件应填写一整行请求 Cookie');
+  const raw = text.trim().replace(/^Cookie:[ \t]*/i, '');
+  if (!raw) throw new Error('Cookie 文件应填写一整行请求 Cookie');
 
   const cookies = new Map();
   for (const part of raw.split(';')) {

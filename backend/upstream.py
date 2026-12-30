@@ -60,10 +60,18 @@ class Upstream:
     async def request(self, path, payload=None, *, method='POST', timeout=30, raw=False):
         if not path.startswith('/') or path.startswith('//'):
             raise ValueError('无效接口地址')
-        try:
+        deadline = asyncio.get_running_loop().time() + timeout
+
+        async def _execute():
             for attempt in range(2):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
                 token = await self.token(force=bool(attempt))
-                response = await self.fetch(method, path, timeout=timeout, json=payload,
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                response = await self.fetch(method, path, timeout=remaining, json=payload,
                                             headers={'Authorization': 'Bearer ' + token})
                 if response.status_code == 401 and attempt == 0 and not os.getenv('PANSOU_API_TOKEN'):
                     continue
@@ -74,24 +82,41 @@ class Upstream:
                 if not isinstance(data, dict):
                     raise ValueError('invalid response')
                 return data
-        except (httpx.HTTPError, ValueError) as exc:
+
+        try:
+            return await asyncio.wait_for(_execute(), timeout=timeout)
+        except (httpx.HTTPError, ValueError, asyncio.TimeoutError) as exc:
             raise SearchFailure('搜索源暂时不可用，请稍后重试。') from exc
 
     async def catalog(self):
         data = await self.request('/api/health', method='GET', timeout=10)
-        data = data.get('data', data)
-        return {key: [x for x in data.get(key, [])[:100] if isinstance(x, str) and
-                      re.fullmatch(r'[\w@.-]{1,80}', x)] for key in ('plugins', 'channels')}
+        if 'data' in data:
+            data = data['data']
+        if not isinstance(data, dict):
+            raise SearchFailure('搜索源返回格式异常，请稍后重试。')
+        out = {}
+        for key in ('plugins', 'channels'):
+            values = data.get(key, [])
+            if not isinstance(values, list):
+                raise SearchFailure('搜索源返回格式异常，请稍后重试。')
+            out[key] = [x for x in values[:100] if isinstance(x, str) and
+                        re.fullmatch(r'[\w@.-]{1,80}', x)]
+        return out
 
     @staticmethod
     def normalize(data):
         if 'code' in data and data['code'] not in (0, 200, '0', '200', 'SUCCESS'):
             raise SearchFailure('搜索源未能完成搜索，本次不扣额度。')
-        data = data.get('data', data)
+        if 'data' in data:
+            data = data['data']
+        if not isinstance(data, dict):
+            raise SearchFailure('搜索结果格式异常，本次不扣额度。')
         groups = data.get('merged_by_type')
         if groups is None and data.get('total') == 0:
             groups = {}
         if not isinstance(groups, dict):
+            raise SearchFailure('搜索结果格式异常，本次不扣额度。')
+        if 'quark' in groups and not isinstance(groups['quark'], list):
             raise SearchFailure('搜索结果格式异常，本次不扣额度。')
         rows, seen = [], set()
         for cloud, items in groups.items():
@@ -123,7 +148,8 @@ class Upstream:
 
     async def check_links(self, items):
         response = await self.request('/api/check/links', {'items': items}, timeout=25)
-        result = response.get('data', response).get('results')
-        if not isinstance(result, list) or len(result) != len(items):
+        payload = response['data'] if 'data' in response else response
+        result = payload.get('results') if isinstance(payload, dict) else None
+        if not isinstance(result, list) or len(result) != len(items) or any(not isinstance(r, dict) for r in result):
             raise SearchFailure('暂时无法检测链接。')
         return [{'state': str(r.get('state', 'unknown')), 'summary': str(r.get('summary') or '')[:160]} for r in result]

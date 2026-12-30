@@ -70,8 +70,8 @@ class QuarkTests(unittest.TestCase):
 
     def test_mcp_ownership_permissions_records_and_unbinding(self):
         self.bind()
-        alice, _, _ = self.login()
-        bob, _, _ = self.login('bob')
+        alice, _, _ = self.login(scope='search drive:read drive:write')
+        bob, _, _ = self.login('bob', scope='search drive:read drive:write')
         args = {'share_url': 'https://pan.quark.cn/s/example', 'fid': 'source',
                 'to_parent_fid': 'destination', 'request_id': 'same-id', 'execute': True}
         self.assertEqual(self.tool(bob['access_token'], 'quark_save_file', args)['error'], 'quark_not_bound')
@@ -103,7 +103,7 @@ class QuarkTests(unittest.TestCase):
 
     def test_large_text_json_escaping_and_other_request_limits(self):
         self.bind()
-        tokens, _, _ = self.login()
+        tokens, _, _ = self.login(scope='search drive:read drive:write')
         headers = {'Authorization': 'Bearer ' + tokens['access_token'],
                    'Accept': 'application/json, text/event-stream', 'Content-Type': 'application/json',
                    'MCP-Protocol-Version': '2025-03-26'}
@@ -194,7 +194,7 @@ class QuarkTests(unittest.TestCase):
 
     def test_manage_and_bulk_transfer_tools_use_authenticated_namespace(self):
         self.bind()
-        tokens, _, _ = self.login()
+        tokens, _, _ = self.login(scope='search drive:read drive:write')
         uid = self.store.login('alice', PASSWORD)['id']
         account = self.store.quark_account(uid)
         cases = [
@@ -323,3 +323,16 @@ class QuarkTests(unittest.TestCase):
         headers = self.web_login()
         self.store.change_user('alice', enabled=False)
         self.assertEqual(self.client.post('/api/quark-account/session', json={}, headers=headers).status_code, 401)
+
+    def test_oauth_scope_enforcement_separates_search_read_and_write(self):
+        self.bind()
+        search_only, _, _ = self.login(scope='search')
+        read_only, _, _ = self.login(scope='search drive:read')
+        self.assertEqual(self.tool(search_only['access_token'], 'quark_status')['error'], 'insufficient_scope')
+        self.assertEqual(self.tool(search_only['access_token'], 'quark_save_file', {
+            'share_url': 'https://pan.quark.cn/s/example', 'fid': 'f', 'to_parent_fid': '0', 'request_id': 's1'
+        })['error'], 'insufficient_scope')
+        self.assertTrue(self.tool(read_only['access_token'], 'quark_status')['bound'])
+        self.assertEqual(self.tool(read_only['access_token'], 'quark_rename', {
+            'fid': 'f', 'name': 'n', 'request_id': 'r1'
+        })['error'], 'insufficient_scope')

@@ -1,15 +1,18 @@
 'use strict';
-let quarkVersion=0,quarkRevealed=false,quarkBound=false,quarkRevealPending=false;
+let quarkVersion=0,quarkRevealed=false,quarkBound=false,quarkRevealPending=false,quarkMutating=false,quarkMutationId=0;
 function syncQuarkCookie(){
   const value=$('quark-cookie').value;
   $('toggle-quark-cookie').disabled=$('copy-quark-cookie').disabled=quarkRevealPending||(!value&&!quarkBound);
+  $('quark-unbind').disabled=quarkMutating||!quarkBound;
+  const submit=$('quark-form').querySelector('[type=submit]');
+  if(submit)submit.disabled=quarkMutating;
   if(!value)quarkRevealed=false;
   $('quark-cookie').type=quarkRevealed?'text':'password';
   $('toggle-quark-cookie').textContent=quarkRevealed?'隐藏':'显示';
   $('toggle-quark-cookie').setAttribute('aria-pressed',String(quarkRevealed));
 }
 function resetQuarkAccount(){
-  quarkVersion++;quarkRevealed=false;quarkBound=false;quarkRevealPending=false;$('quark-form').reset();$('quark-unbind').disabled=true;
+  quarkVersion++;quarkMutationId++;quarkRevealed=false;quarkBound=false;quarkRevealPending=false;quarkMutating=false;$('quark-form').reset();$('quark-unbind').disabled=true;
   $('quark-cookie').placeholder='请输入 Cookie';$('quark-cookie').setAttribute('aria-label','Cookie');
   syncQuarkCookie();$('quark-status').textContent='未绑定';
 }
@@ -63,17 +66,21 @@ $('copy-quark-cookie').addEventListener('click',async()=>{
   try{const value=await readQuarkCookie();if(value)clipboard(value);}catch(error){toast(message(error));}
 });
 $('quark-form').addEventListener('submit',async event=>{
-  event.preventDefault();const owner=state.csrf,version=++quarkVersion,button=event.currentTarget.querySelector('[type=submit]');
-  button.disabled=true;
+  event.preventDefault();if(quarkMutating)return;
+  const owner=state.csrf,version=++quarkVersion,mutId=++quarkMutationId;
+  quarkMutating=true;quarkRevealPending=false;syncQuarkCookie();
   const cookie=$('quark-cookie').value;
   try{const data=await post('/api/quark-account',{cookie});
     if(state.user&&state.csrf===owner&&version===quarkVersion){renderQuarkAccount(data);toast('夸克账号已绑定');}}
   catch(error){if(state.csrf===owner&&version===quarkVersion)toast(message(error));}
-  finally{button.disabled=false;}
+  finally{if(state.csrf===owner&&mutId===quarkMutationId){quarkMutating=false;syncQuarkCookie();}}
 });
 $('quark-unbind').addEventListener('click',async()=>{
-  const owner=state.csrf,version=++quarkVersion;
+  if(quarkMutating)return;
+  const owner=state.csrf,version=++quarkVersion,mutId=++quarkMutationId;
+  quarkMutating=true;quarkRevealPending=false;syncQuarkCookie();
   try{const data=await api('/api/quark-account',{method:'DELETE'});
     if(state.user&&state.csrf===owner&&version===quarkVersion){renderQuarkAccount(data,true);toast('已解除夸克绑定');}}
   catch(error){if(state.csrf===owner&&version===quarkVersion)toast(message(error));}
+  finally{if(state.csrf===owner&&mutId===quarkMutationId){quarkMutating=false;syncQuarkCookie();}}
 });

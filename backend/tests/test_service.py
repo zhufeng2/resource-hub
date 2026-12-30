@@ -66,12 +66,12 @@ class ServiceTests(unittest.TestCase):
                 pass
         self.temp.cleanup()
 
-    def login(self, username='alice', verifier='x' * 43):
+    def login(self, username='alice', verifier='x' * 43, scope='search'):
         registration = self.client.post('/oauth/register', json={'redirect_uris': [CALLBACK], 'token_endpoint_auth_method': 'none'})
         self.assertEqual(registration.status_code, 201, registration.text)
         client_id = registration.json()['client_id']
         params = {'client_id': client_id, 'redirect_uri': CALLBACK, 'response_type': 'code',
-                  'scope': 'search', 'state': 'original-state', 'resource': self.settings.resource,
+                  'scope': scope, 'state': 'original-state', 'resource': self.settings.resource,
                   'code_challenge_method': 'S256', 'code_challenge': pkce(verifier)}
         response = self.client.get('/oauth/authorize', params=params)
         self.assertEqual(response.status_code, 200, response.text)
