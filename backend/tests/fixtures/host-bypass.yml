@@ -1,0 +1,22 @@
+payload:
+  - PROCESS-NAME,trojan
+  - PROCESS-NAME,trojan.exe
+  - 'PROCESS-PATH-REGEX,.*/QQ\.app/.*'
+  - 'PROCESS-PATH-REGEX,.*/WeChat\.app/.*'
+  - 'PROCESS-PATH-REGEX,.*/UURemote\.app/.*'
+  - 'PROCESS-PATH-REGEX,.*/NeteaseMusic\.app/.*'
+  - 'PROCESS-PATH-REGEX,.*/DingTalk\.app/.*'
+  - 'PROCESS-PATH-REGEX,.*/Feishu\.app/.*'
+  - PROCESS-NAME,appstoreagent
+  - PROCESS-NAME,com.apple.Safari.SafeBrowsing.Service
+  - PROCESS-NAME,QQ.exe
+  - PROCESS-NAME,WeChat.exe
+  - PROCESS-NAME,Weixin.exe
+  - PROCESS-NAME,UURemote.exe
+  - PROCESS-NAME,cloudmusic.exe
+  - 'PROCESS-NAME,League of Legends.exe'
+  - PROCESS-NAME,LeagueClient.exe
+  - PROCESS-NAME,LeagueClientUx.exe
+  - PROCESS-NAME,LeagueClientUxRender.exe
+  - PROCESS-NAME,WeGame.exe
+  - PROCESS-NAME,wegame_env.exe

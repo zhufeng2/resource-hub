@@ -33,5 +33,7 @@ node_modules
 **/.env.*
 **/.DS_Store
 web/tests
+web/tests/**
 web/design
 backend/tests
+backend/tests/**

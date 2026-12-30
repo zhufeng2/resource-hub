@@ -78,10 +78,19 @@ main() {
     return 1
   fi
 
-  if [[ "$force" != '--force' && -f "$cache_dir/deployed-commit" \
-      && "$(cat "$cache_dir/deployed-commit")" == "$target_commit" ]]; then
-    echo '当前版本已部署，无需更新。使用 --force 可重新构建。'
-    return 0
+  if [[ "$force" != '--force' && -f "$cache_dir/deployed-commit" ]]; then
+    deployed_commit=$(cat "$cache_dir/deployed-commit")
+    if [[ "$deployed_commit" == "$target_commit" ]]; then
+      echo '当前版本已部署，无需更新。使用 --force 可重新构建。'
+      return 0
+    fi
+    if git cat-file -e "${deployed_commit}^{commit}" 2>/dev/null \
+        && git diff --quiet "$deployed_commit" "$target_commit" -- \
+          backend web .dockerignore ':(exclude)backend/tests' ':(exclude)web/tests' ':(exclude)web/design'; then
+      printf '%s\n' "$target_commit" >"$cache_dir/deployed-commit"
+      echo '仅非运行时文件变更（测试/文档），无需重新构建服务。使用 --force 可强制构建。'
+      return 0
+    fi
   fi
 
   # Build a temporary Dockerfile to retain the working ECR image source,
