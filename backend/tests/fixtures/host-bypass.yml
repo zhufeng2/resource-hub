@@ -20,3 +20,8 @@ payload:
   - PROCESS-NAME,LeagueClientUxRender.exe
   - PROCESS-NAME,WeGame.exe
   - PROCESS-NAME,wegame_env.exe
+  - PROCESS-NAME,com.tencent.mm
+  - PROCESS-NAME,com.tencent.mobileqq
+  - PROCESS-NAME,com.netease.cloudmusic
+  - PROCESS-NAME,com.alibaba.android.rimet
+  - PROCESS-NAME,com.ss.android.lark
