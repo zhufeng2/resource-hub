@@ -159,7 +159,7 @@ class WebTests(unittest.TestCase):
         self.store.preferences(user_id, {'theme': 'dark'})
         self.store.reserve(user_id, 'pending-delete', 'test')
         with self.store.connection(True) as db:
-            db.execute("INSERT INTO codes VALUES('test-code',?,'client','redirect','challenge','resource',9999999999)", (user_id,))
+            db.execute("INSERT INTO codes VALUES('test-code',?,'client','redirect','challenge','resource',9999999999,'search')", (user_id,))
         headers = self.web_login('admin')
         response = self.client.request('DELETE', f'/api/users/{user_id}', json={'username': 'bob'}, headers=headers)
         self.assertEqual(response.status_code, 200, response.text)
